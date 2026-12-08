@@ -281,17 +281,22 @@ impl Probe {
         );
         let line = match &player.vehicle {
             None => "none".to_owned(),
-            Some(v) => format!(
-                "ptr={:X} guid={:08X} owned={:?} pos={:.1},{:.1},{:.1} cell={:?} {}",
-                v.ptr,
-                v.guid,
-                v.personal,
-                v.pos[0],
-                v.pos[1],
-                v.pos[2],
-                world::cell(v.ptr),
-                basis(&v.axes)
-            ),
+            Some(v) => {
+                let model_type = mem::ptr(v.ptr + crate::offsets::vehicle::MODEL_INFO)
+                    .and_then(|info| mem::read::<u8>(info + crate::offsets::vehicle::MODEL_TYPE));
+                format!(
+                    "ptr={:X} guid={:08X} type={} model_type={model_type:?} owned={:?} pos={:.1},{:.1},{:.1} cell={:?} {}",
+                    v.ptr,
+                    v.guid,
+                    v.vehicle_type,
+                    v.personal,
+                    v.pos[0],
+                    v.pos[1],
+                    v.pos[2],
+                    world::cell(v.ptr),
+                    basis(&v.axes)
+                )
+            }
         };
         self.emit("vehicle", line);
     }

@@ -12,6 +12,8 @@ pub struct Vehicle {
     pub pos: V3,
     /// Right, forward and up rows of the entity matrix.
     pub axes: [V3; 3],
+    /// The title's vehicle type byte at CVehicle+0xFA.
+    pub vehicle_type: u8,
     /// The runtime ownership decision from CEntity+0xE8.
     pub personal: Option<bool>,
     pub population_flags: Option<u32>,
@@ -179,6 +181,7 @@ pub fn vehicle(_img: &Image, ptr: usize) -> Option<Vehicle> {
     Some(Vehicle {
         ptr,
         guid,
+        vehicle_type: mem::read(ptr + veh::TYPE)?,
         pos: position(ptr)?,
         axes: [mem::v3(m)?, mem::v3(m + 0x10)?, mem::v3(m + 0x20)?],
         personal: population_flags.map(personal_vehicle),

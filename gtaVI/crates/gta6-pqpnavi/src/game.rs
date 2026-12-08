@@ -106,6 +106,8 @@ struct TestIni {
     pass_first_screen: bool,
     pad_probe_after_ms: Option<u32>,
     pause_after_ms: Option<u32>,
+    preview_after_ms: Option<u32>,
+    quit_after_ms: Option<u32>,
     autodrive: bool,
     turns: bool,
     course: Option<Course>,
@@ -121,6 +123,8 @@ impl TestIni {
         pass_first_screen: false,
         pad_probe_after_ms: None,
         pause_after_ms: None,
+        preview_after_ms: None,
+        quit_after_ms: None,
         autodrive: false,
         turns: false,
         course: None,
@@ -143,6 +147,8 @@ impl TestIni {
             pass_first_screen: get("pass_first_screen") != Some("0"),
             pad_probe_after_ms: get("pad_probe_after_ms").and_then(|v| v.parse().ok()),
             pause_after_ms: get("pause_after_ms").and_then(|v| v.parse().ok()),
+            preview_after_ms: get("preview_after_ms").and_then(|v| v.parse().ok()),
+            quit_after_ms: get("quit_after_ms").and_then(|v| v.parse().ok()),
             autodrive: get("autodrive") == Some("1"),
             turns: get("turns") == Some("1"),
             course: Course::parse(get).unwrap_or_else(|e| {
@@ -205,6 +211,8 @@ pub fn run(module: usize) {
     let mut course = test.course.filter(|_| course::install(&img));
     let mut saves = (launched == Launch::Test).then(autosave::Watch::default);
     let (mut pause_after, mut pause_from) = (test.pause_after_ms, None::<u32>);
+    let (mut preview_after, mut preview_from) = (test.preview_after_ms, None::<u32>);
+    let quit_after = test.quit_after_ms;
     while !STOP.load(Ordering::Relaxed) {
         if !test.navi && pad == PadPhase::Done && pause_from.is_none() {
             log!("navi=0: the pad is done; the worker ends");
@@ -212,6 +220,10 @@ pub fn run(module: usize) {
         }
         std::thread::sleep(TICK);
         let now = clock.elapsed().as_millis() as u32;
+        if quit_after.is_some_and(|at| now >= at) {
+            log!("TEST quit_after_ms reached at gt={now}");
+            std::process::exit(0);
+        }
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if let Some(s) = &mut saves {
                 s.tick(&img, now);
@@ -245,10 +257,18 @@ pub fn run(module: usize) {
                 return;
             }
             let Some(player) = world::player(&img) else { return };
-            if player.vehicle.is_some()
-                && let Some(after) = pause_after.take()
-            {
-                pause_from = Some(now + after);
+            if player.vehicle.is_some() {
+                if let Some(after) = pause_after.take() {
+                    pause_from = Some(now + after);
+                }
+                if let Some(after) = preview_after.take() {
+                    preview_from = Some(now + after);
+                }
+            }
+            let preview = preview_from.is_some_and(|at| now >= at);
+            if preview {
+                preview_from = None;
+                log!("TEST preview key at gt={now}");
             }
             if let Some(c) = course.take() {
                 course::start(img.clone(), c, &STOP);
@@ -256,7 +276,7 @@ pub fn run(module: usize) {
             navi.get_or_insert_with(|| {
                 Navi::start(&img, &dir.join("PqpNavi.ini"), &voices, test.trace, launched == Launch::Test)
             })
-            .tick(&img, &player, now);
+            .tick(&img, &player, now, preview);
         }));
         if r.is_err() {
             log!("worker panicked; PqpNavi disabled");
@@ -470,6 +490,8 @@ impl SlotRoads {
     }
 }
 
+type CarState = (u32, Option<bool>, Option<u32>, u8);
+
 struct Navi {
     settings: Settings,
     installed: Vec<(String, String, PathBuf)>,
@@ -490,7 +512,7 @@ struct Navi {
     /// The game's pause bytes as last read; None while unreadable.
     pause: Option<world::Pause>,
     trace: bool,
-    car_seen: Option<(u32, Option<bool>, Option<u32>)>,
+    car_seen: Option<CarState>,
     speed_from: Option<SpeedFrom>,
 }
 
@@ -542,7 +564,7 @@ impl Navi {
         }
     }
 
-    fn tick(&mut self, img: &Image, player: &Player, now: u32) {
+    fn tick(&mut self, img: &Image, player: &Player, now: u32, preview_key: bool) {
         let focused = game_focused();
         let heard = focused || self.speak_unfocused;
         let pause = world::pause(img);
@@ -577,16 +599,20 @@ impl Navi {
         // Other bits of the population flags flicker between readings of one car; only those ownership reads make a
         // new line, so a taken car turning into a mission entity shows.
         let ownership_bits = |f: u32| f & (veh::MISSION_MASK | veh::TAKEN_BITS);
-        let seen = player.vehicle.as_ref().map(|v| (v.guid, v.personal, v.population_flags.map(ownership_bits)));
+        let seen = player
+            .vehicle
+            .as_ref()
+            .map(|v| (v.guid, v.personal, v.population_flags.map(ownership_bits), v.vehicle_type));
         if seen != self.car_seen {
             self.car_seen = seen;
             let car = player.vehicle.as_ref();
             log!(
-                "CAR gt={now} guid={:08X?} personal={:?} flags={:08X?} ptr={:X?}",
+                "CAR gt={now} guid={:08X?} personal={:?} flags={:08X?} ptr={:X?} type={}",
                 car.map(|v| v.guid),
                 car.and_then(|v| v.personal),
                 car.and_then(|v| v.population_flags),
-                car.map(|v| v.ptr)
+                car.map(|v| v.ptr),
+                car.map_or(0, |v| v.vehicle_type)
             );
         }
         // Read before muting again: whether the game's GPS voice stayed muted since the last tick.
@@ -671,7 +697,7 @@ impl Navi {
             route,
             weather: world::weather(img).map_or(Weather::Clear, |w| w.kind()),
             limit: roads::limit_at(img, pos),
-            key: focused && key_down(self.settings.switch_key),
+            key: preview_key || (focused && key_down(self.settings.switch_key)),
             paused: self.paused(),
         };
         if self.trace {

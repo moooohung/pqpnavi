@@ -70,6 +70,8 @@ const TELEPORT_WITHIN: Duration = Duration::from_secs(5);
 const STREAM_AFTER_TELEPORT: Duration = Duration::from_secs(5);
 const ROUTE_WITHIN: Duration = Duration::from_secs(15);
 const SEATED_WITHIN: Duration = Duration::from_secs(20);
+/// A spawn without `drive=1` stays seated this long for cue and preview checks.
+const SEAT_ONLY: Duration = Duration::from_secs(12);
 /// gta6master's bound for a whole spawn (docs/gta6-natives.md 5).
 const SPAWN_WITHIN: Duration = Duration::from_secs(20);
 /// AM_Rain's rain level first rose 16.3 s after the weather was set (c2b-amrain-w2).
@@ -134,8 +136,8 @@ fn numbers<const N: usize>(text: &str) -> Option<[f32; N]> {
 impl Course {
     /// The course in `PqpNavi.test.ini`, read through `get`: `teleport=car` or `teleport=x,y,z[,heading]`,
     /// `waypoint=x,y,z`, `drive=0|1` (1 needs a waypoint), `drive_speed=m/s`, `drive_style=<bit set>` (decimal or
-    /// `0x` hex; the title's own default without it), `spawn=<model name>` (needs
-    /// `drive=1`; not with `teleport=car`), `spawn_at=x,y,z,heading` (needs `spawn`; not with `teleport`),
+    /// `0x` hex; the title's own default without it), `spawn=<model name>` (seats the player without
+    /// driving when `drive=0`; not with `teleport=car`), `spawn_at=x,y,z,heading` (needs `spawn`; not with `teleport`),
     /// `weather=<weather type name>`. None when it has none of these; an error for any value that is not one of
     /// these, numbers included that are not finite.
     pub fn parse<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Result<Option<Course>, String> {
@@ -179,9 +181,6 @@ impl Course {
             Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => Some(v.to_owned()),
             Some(v) => return Err(format!("spawn={v}: not a model name (letters, digits and _)")),
         };
-        if spawn.is_some() && !drive {
-            return Err("spawn needs drive=1: the spawned car is checked once the player drives it".to_owned());
-        }
         if spawn.is_some() && teleport == Some(Teleport::BesideLastCar) {
             return Err("teleport=car and spawn both choose the car".to_owned());
         }
@@ -204,16 +203,8 @@ impl Course {
             Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => Some(v.to_owned()),
             Some(v) => return Err(format!("weather={v}: not a weather type name (letters, digits and _)")),
         };
-        Ok((teleport.is_some() || waypoint.is_some() || drive || weather.is_some()).then_some(Course {
-            teleport,
-            waypoint,
-            drive,
-            speed,
-            style,
-            spawn,
-            spawn_at,
-            weather,
-        }))
+        Ok((teleport.is_some() || waypoint.is_some() || drive || spawn.is_some() || weather.is_some())
+            .then_some(Course { teleport, waypoint, drive, speed, style, spawn, spawn_at, weather }))
     }
 }
 
@@ -908,10 +899,10 @@ fn run(img: &Image, course: &Course, clock: &Clock) -> bool {
     if let Some(w) = waypoint_now {
         ok &= check_waypoint(img, clock, w).is_some();
     }
-    let (true, Some(to)) = (course.drive, course.waypoint) else {
+    if !course.drive && course.spawn.is_none() {
         log!("COURSE {} done (no drive)", clock.at());
         return ok;
-    };
+    }
     if !ok {
         log!("COURSE {} course ends before the drive: a step was not verified", clock.at());
         return false;
@@ -1022,6 +1013,17 @@ fn run(img: &Image, course: &Course, clock: &Clock) -> bool {
         }
     }
 
+    if !course.drive {
+        if !clock.sleep(SEAT_ONLY) {
+            return false;
+        }
+        log!("COURSE {} done (seated, no drive)", clock.at());
+        return ok;
+    }
+    let Some(to) = course.waypoint else {
+        log!("COURSE {} drive=1 has no waypoint", clock.at());
+        return false;
+    };
     guidance::begin();
     match clock.job("waypoint", move |t| t.set_waypoint(to)) {
         Ok(()) => log!("COURSE {} called: SET_WAYPOINT {}", clock.at(), v3(to)),
@@ -1253,6 +1255,10 @@ mod tests {
             Ok(Some("yosemite".to_owned()))
         );
         assert_eq!(
+            parse("spawn=dinghy\nspawn_at=4,5,6,90").map(|c| c.map(|c| (c.spawn, c.drive))),
+            Ok(Some((Some("dinghy".to_owned()), false)))
+        );
+        assert_eq!(
             parse("waypoint=1,2,3\ndrive=1\nweather=RAIN").map(|c| c.and_then(|c| c.weather)),
             Ok(Some("RAIN".to_owned()))
         );
@@ -1296,7 +1302,6 @@ mod tests {
             "waypoint=1,2,3\ndrive=1\nspawn=",
             "waypoint=1,2,3\ndrive=1\nspawn=yose mite",
             "waypoint=1,2,3\ndrive=1\nspawn=../x",
-            "waypoint=1,2,3\nspawn=yosemite",
             "teleport=car\nwaypoint=1,2,3\ndrive=1\nspawn=yosemite",
             "waypoint=1,2,3\ndrive=1\nspawn_at=4,5,6,90",
             "waypoint=1,2,3\ndrive=1\nspawn=yosemite\nspawn_at=4,5,6",
@@ -1441,6 +1446,7 @@ mod tests {
         let car = Vehicle {
             ptr: 0,
             guid: 0,
+            vehicle_type: 0,
             pos: [10.0, 20.0, 3.0],
             axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             personal: None,

@@ -23,7 +23,7 @@ rem xinput1_4.dll, which the host loads from its own folder, so a run puts the b
 rem or the installed PqpNavi6.dll when no build is staged) and moves the installed PqpNavi6.dll aside, so the proxy
 rem loads nothing and each process runs one PqpNavi. PqpNavi reads its ini files and the pending mark
 rem (_pqpnavi-test\pending) and writes PqpNavi.log beside itself: those go to the host's folder too.
-rem Test runs use Mandy only. Foxhound and Leila run on the user's desktop and take the foreground, so they are
+rem Test runs use Mandy or Darner. Foxhound and Leila run on the user's desktop and take the foreground, so they are
 rem refused; their entries below remain so a run of theirs that never put its files back still can.
 rem   foxhound  foxhound\Foxhound.exe --play: the saved launcher.ini settings and the shader and pipeline caches built
 rem             with them. Host foxhound\victory.exe. Saves %LOCALAPPDATA%\victory\data; settings
@@ -48,6 +48,8 @@ rem game gets this run's token (PQPNAVI_TEST_RUN, also in the pending mark): Pqp
 rem when the two match, so test files left behind do nothing in a normal launch.
 rem The test files (PqpNavi.test.ini, and xinput1_4.dll and PqpNavi.ini when given) come from _pqpnavi-test, or
 rem from the folder PQPNAVI_TEST_FILES names, so runs of several callers do not take each other's files.
+rem   darner    darner\darner.exe play <title exe>: the title in Darner, on the test desktop. The title proxy
+rem             loads the installed connector from the game folder, so that DLL stays in place.
 rem   PqpNavi-test.bat [engine]           run with PqpNavi.test.ini (requires it unless dry-run)
 rem   PqpNavi-test.bat [engine] dry-run   back up, apply and restore the files without starting the game
 rem   PqpNavi-test.bat restore            only put back what an interrupted run left
@@ -67,11 +69,9 @@ if not exist "%GAME_DIR%\game_scarlett_master.exe" (
     exit /b 1
 )
 if /i not "%MODE%"=="" if /i not "%MODE%"=="dry-run" if /i not "%MODE%"=="restore" (
-    echo Unknown engine or mode "%MODE%": PqpNavi-test.bat [mandy] [dry-run], or PqpNavi-test.bat restore.
+    echo Unknown engine or mode "%MODE%": PqpNavi-test.bat [mandy|darner] [dry-run], or PqpNavi-test.bat restore.
     exit /b 1
 )
-call :engine "%ENGINE%" || exit /b 1
-
 set "STATE=%GAME_DIR%\_pqpnavi-test"
 set "BACKUP=%STATE%\backup"
 set "PENDING=%STATE%\pending"
@@ -79,6 +79,7 @@ set "PENDING=%STATE%\pending"
 set "TEST_FILES=xinput1_4.dll PqpNavi.ini PqpNavi.test.ini"
 set "HOST_FILES=%TEST_FILES% PqpNavi.log"
 set "INSTALLED=%BACKUP%\installed\PqpNavi6.dll"
+call :engine "%ENGINE%" || exit /b 1
 
 if "%~1"=="__supervise" goto supervise
 
@@ -107,7 +108,7 @@ rem The engine is the first argument when it names one; the mode follows it, or 
 :args
 set "ENGINE=mandy"
 set "MODE=%~1"
-for %%E in (foxhound mandy leila) do if /i "%~1"=="%%E" (
+for %%E in (foxhound mandy darner leila) do if /i "%~1"=="%%E" (
     set "ENGINE=%%E"
     set "MODE=%~2"
 )
@@ -115,8 +116,8 @@ exit /b 0
 
 rem Sets what a run in engine %1 starts, waits for, backs up, and where its host program runs.
 :engine
-for %%E in (foxhound mandy leila) do if /i "%~1"=="%%E" goto engine_%%E
-echo Unknown engine "%~1": foxhound, mandy or leila.
+for %%E in (foxhound mandy darner leila) do if /i "%~1"=="%%E" goto engine_%%E
+echo Unknown engine "%~1": foxhound, mandy, darner or leila.
 exit /b 1
 
 :engine_foxhound
@@ -144,6 +145,18 @@ set "MANDY_DATA=%LOCALAPPDATA%\Leonida\d3d12"
 set "SAVES=%LOCALAPPDATA%\Leonida\d3d12\data"
 exit /b 0
 
+:engine_darner
+set "ENGINE=darner"
+set "GAME_DESKTOP=PqpNaviTest"
+set "ENGINE_DIR=%GAME_DIR%\darner"
+set "LAUNCHER=%GAME_DIR%\darner\darner.exe"
+set "HOST_DIR=%GAME_DIR%\darner"
+set "PROCS=darner.exe"
+set "PROC_DIRS=%GAME_DIR%\darner"
+set "SAVES=%GAME_DIR%\darner\data\7952987A"
+set SETTINGS="%GAME_DIR%\darner\darner-settings.txt" "%GAME_DIR%\darner\victory-settings.txt"
+exit /b 0
+
 :engine_leila
 set "ENGINE=leila"
 set "GAME_DESKTOP="
@@ -161,8 +174,8 @@ forfiles /p "%TEMP%" /m PqpNavi-test-*.bat /d -1 /c "cmd /d /c del /f /q @path" 
 call :wait_others || exit /b 1
 if exist "%PENDING%" call :recover || exit /b 1
 if /i "%MODE%"=="restore" exit /b 0
-if /i not "%ENGINE%"=="mandy" (
-    echo Test runs use Mandy only: %ENGINE% runs on your desktop and takes the foreground. Run PqpNavi-test.bat mandy.
+if /i not "%ENGINE%"=="mandy" if /i not "%ENGINE%"=="darner" (
+    echo Test runs use Mandy or Darner: %ENGINE% runs on your desktop and takes the foreground. Run PqpNavi-test.bat mandy or darner.
     exit /b 1
 )
 if not exist "%LAUNCHER%" (
@@ -291,6 +304,11 @@ rem fixed 1080-line render height and without frame generation: the profile's de
 rem took 29-34 GB of a 32 GB PC before the card was removed.
 :play_mandy
 powershell -NoProfile -ExecutionPolicy Bypass -File "%LAUNCHER%" -Game "%GAME_DIR%" -Data "%MANDY_DATA%" -Resolution 1080 -NoFrameGen %PQPNAVI_MANDY_ARGS%
+set "RUN_RC=%ERRORLEVEL%"
+exit /b 0
+
+:play_darner
+"%LAUNCHER%" play "%GAME_DIR%\game_scarlett_master.exe" --series-s --dlss off --no-framegen-ready --set DARNER_MENU_RES=720 --set DARNER_MENU_DLSS=off --set DARNER_MENU_FRAMEGEN=0 --set DARNER_DLSS=0 --set DARNER_FRAMEGEN=0
 set "RUN_RC=%ERRORLEVEL%"
 exit /b 0
 

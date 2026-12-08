@@ -1020,3 +1020,19 @@ population type 해석도 정정한다. `3C2FD39`의 `mov ecx,412h`는 BMI `bext
 
 `CARDIAG`, script/HUD native, plate read, street sampling과 Mandy smoke용 pad/teleport 코드를 제거했다. 일반 `CAR gt={now} car=Some((guid, personal, flags)) ptr=..` logging만 남겼다.
 
+## 8. 해상·공중 차량 분류 조사 (2026-12-09, 미확정)
+
+`CVehicle + 0xFA`의 타입 바이트 위치는 확인했지만 정수값의 이름은 아직 확정하지 못했다. 따라서 이 값을 해상·공중으로 분류하는 프로덕션 코드와 회귀 테스트는 넣지 않았다. `PROBE vehicle`는 `type=`과 `model_type=`만 기록한다.
+
+아래 주소는 모두 **RVA**다. `gta6-recon disasm`도 RVA를 받는다. 이미지 베이스를 더한 VA가 아니다.
+
+- RVA `0x19455BC`: `movzbl 0xFA(%rsi),%r14d`. 차량 포인터 `rsi`에서 타입 바이트를 읽는다.
+- RVA `0x194568C..0x1945690`: `cmp $0xB,%r14d; ja 0x1945928`. 0~11만 유효한 drive-task 경우다.
+- RVA `0x1945696..0x19456A7`: `lea 0x676FE80(%rip),%rcx; movslq (%rcx,%rax,4),%rax; add %rcx,%rax; jmp *%rax`.
+- 표 RVA `0x676FE80`의 12개 항목은 순서대로 RVA `0x19456A9, 0x1945863, 0x19456A9, 0x19456A9, 0x1945928, 0x19457C6, 0x19457C6, 0x19456A9, 0x19456A9, 0x1945736, 0x1945736, 0x1945736`이다. 특히 **type 1은 단일 경우 RVA `0x1945863`**로 가고, type 4는 공통 작업을 만들지 않는 RVA `0x1945928`로 간다. type 9·10·11은 모두 RVA `0x1945736`을 공유한다.
+- RVA `0x14068A9C4..0x14068A9CB`: `cmpb $0x4,0xFA(%rcx); sete %dil`. type 4를 참으로 하는 별도 판별이다.
+- RVA `0x140E1C4E0..0x140E1C50D`: 현재 엔티티를 얻고 `[+0x30] == 2`를 확인한 뒤 `[+0xFA] == 9`를 반환한다.
+- RVA `0x144EDA616..0x144EDA622`: `mov 0xFA(%rax),%cl; and $0xFE,%cl; cmp $0xA,%cl; je ...`. type 10과 11을 같은 쌍으로 취급한다.
+
+이 근거만으로 type 4를 보트, 5·6을 항공기, 9를 잠수함, 10·11을 수륙양용 육상 차량이라고 이름 붙일 수 없다. type 1의 의미도 정해지지 않았다. 실행 파일에서 `VEHICLE_TYPE_*` 문자열과 그 JOAAT 해시를 찾았고 RPF의 `vehicles.meta`를 찾으려 했지만 이름 대응을 확인하지 못했다. Darner 실행은 `PROBE ped player=null`에서 월드 진입을 완료하지 못했다. 따라서 실시간 type 관찰도 미확인이다. 명명표나 `vehicles.meta`의 `<type>`와 loader의 `+0xFA` 저장 경로를 연결하지 않는 한 분류를 추가하지 않는다.
+

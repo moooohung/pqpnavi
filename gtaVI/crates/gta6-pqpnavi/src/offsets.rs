@@ -124,9 +124,14 @@ pub mod vehicle {
     pub const HANDLE_INDEX: u32 = 0x1_FFFF;
     pub const HANDLE_GENERATION: u32 = 0xFFFE_0000;
     pub const SLOT_GENERATION: u32 = 0x7FE_0000;
+    /// The title's vehicle type byte. 0x19455BC reads it from the vehicle and 0x194568C..0x19456A7 dispatches
+    /// the vehicle's drive task through the 12-case table at 0x676FE80.
+    pub const TYPE: usize = 0xFA;
     /// An entity's model info, and the model key in it (0x1B95E00 reads `[info+0x60]`).
     pub const MODEL_INFO: usize = 0x20;
     pub const MODEL_KEY: usize = 0x60;
+    /// Model info's broad asset type. 0x5E523C0 reads this byte and tests `& 7 == 5` for a vehicle.
+    pub const MODEL_TYPE: usize = 0x99;
 }
 
 pub mod weather {
