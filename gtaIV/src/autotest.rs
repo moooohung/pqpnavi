@@ -41,6 +41,10 @@ struct Config {
     voices: Vec<String>,
     /// Dump path nodes and car generators, and walk the player into a car, before the runs.
     diag: bool,
+    /// Spawn one model at `probe_at`, seat the player, try its voice preview and finish without driving.
+    probe: bool,
+    probe_at: Option<(V3, f32)>,
+    probe_voice: Option<String>,
     model: std::ffi::CString,
     driver_model: std::ffi::CString,
     driver_pedtype: u32,
@@ -79,6 +83,9 @@ impl Config {
             follow_gps: true,
             voices: Vec::new(),
             diag: false,
+            probe: false,
+            probe_at: None,
+            probe_voice: None,
             model: c"SULTAN".into(),
             driver_model: c"M_M_TAXIDRIVER".into(),
             driver_pedtype: 1,
@@ -114,6 +121,14 @@ impl Config {
                 "background" => c.background = v == "1",
                 "voices" => c.voices = v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect(),
                 "diag" => c.diag = v == "1",
+                "probe" => c.probe = v == "1",
+                "probe_at" => {
+                    let f: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                    if let [x, y, z, heading] = f[..] {
+                        c.probe_at = Some(([x, y, z], heading));
+                    }
+                }
+                "probe_voice" => c.probe_voice = Some(v.to_owned()),
                 "model" => c.model = std::ffi::CString::new(v).unwrap_or(c.model.clone()),
                 "driver_model" => c.driver_model = std::ffi::CString::new(v).unwrap_or(c.driver_model.clone()),
                 "driver_pedtype" => c.driver_pedtype = int().unwrap_or(c.driver_pedtype),
@@ -161,6 +176,15 @@ struct Run {
 enum State {
     Idle,
     /// Diagnostics before the runs: path nodes requested, then dumped.
+    ProbeModel {
+        car_model: u32,
+        since_ms: u32,
+    },
+    ProbeSeated {
+        veh: u32,
+        since_ms: u32,
+        switched: bool,
+    },
     DiagNodes {
         since_ms: u32,
     },
@@ -314,7 +338,12 @@ impl AutoTest {
                     n::force_weather_now(w);
                     log!("WEATHER forced {w}");
                 }
-                if self.cfg.diag {
+                if self.cfg.probe {
+                    let model = n::hash_key(&self.cfg.model);
+                    n::request_model(model);
+                    log!("PROBE request model {:?} hash={model:08X} at={:?}", self.cfg.model, self.cfg.probe_at);
+                    self.state = State::ProbeModel { car_model: model, since_ms: now };
+                } else if self.cfg.diag {
                     n::load_all_path_nodes(true);
                     self.state = State::DiagNodes { since_ms: now };
                 } else if self.cfg.owned_test {
@@ -330,6 +359,50 @@ impl AutoTest {
 
         match &mut self.state {
             State::Idle => {}
+            State::ProbeModel { car_model, since_ms } => {
+                let (car_model, since_ms) = (*car_model, *since_ms);
+                if !n::has_model_loaded(car_model) {
+                    if now.wrapping_sub(since_ms) > 15_000 {
+                        log!("PROBE model not loaded after 15 s");
+                        self.finish_series();
+                    }
+                    return;
+                }
+                let Some((at, heading)) = self.cfg.probe_at else {
+                    log!("PROBE needs probe_at=x,y,z,heading");
+                    self.finish_series();
+                    return;
+                };
+                let veh = n::create_car(car_model, at);
+                n::set_car_heading(veh, heading);
+                n::set_car_on_ground_properly(veh);
+                n::mark_model_as_no_longer_needed(car_model);
+                n::warp_char_into_car(ped, veh);
+                self.spawned = Some(veh);
+                log!("PROBE spawned car={veh} model={:08X} at={at:?}", n::car_model(veh));
+                self.state = State::ProbeSeated { veh, since_ms: now, switched: false };
+            }
+            State::ProbeSeated { veh, since_ms, switched } => {
+                let (veh, since_ms, did_switch) = (*veh, *since_ms, *switched);
+                if !n::is_char_in_any_car(ped) {
+                    if now.wrapping_sub(since_ms) > 15_000 {
+                        log!("PROBE player did not enter car {veh}");
+                        self.finish_series();
+                    }
+                    return;
+                }
+                if !did_switch && now.wrapping_sub(since_ms) >= 2_000 {
+                    let voice = self.cfg.probe_voice.clone().or_else(|| self.cfg.voices.first().cloned());
+                    if let Some(voice) = voice {
+                        log!("PROBE switch voice {voice}");
+                        self.switch_voice = Some(VoiceSwitch::To(voice));
+                    }
+                    *switched = true;
+                }
+                if now.wrapping_sub(since_ms) >= 12_000 {
+                    self.finish_series();
+                }
+            }
             State::DiagNodes { since_ms } => {
                 if now.wrapping_sub(*since_ms) < 5_000 {
                     return;

@@ -25,7 +25,7 @@ pub struct RunEnd {
     pub dist: f32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Said {
     pub time_ms: u32,
     pub run: u32,
@@ -199,6 +199,7 @@ impl Session {
         let (mut last_time, mut run_base) = (0u32, 0u32);
         let mut last_snap: Option<Snapshot> = None;
         let mut limit = SpeedLimit::City;
+        let mut sea_air = false;
         for line in text.lines() {
             let kind = line.split_whitespace().next().unwrap_or("");
             match kind {
@@ -230,6 +231,12 @@ impl Session {
                         _ => {}
                     }
                 }
+                "CAR" => match field(line, "kind") {
+                    Some("sea_air") => sea_air = true,
+                    Some("land") => sea_air = false,
+                    _ if field(line, "handle") == Some("0") => sea_air = false,
+                    _ => {}
+                },
                 "ROUTE" => {
                     if let Some((i, slot)) = parse_slot(line)
                         && i < slots.len()
@@ -259,7 +266,7 @@ impl Session {
                     };
                     let snap = Snapshot {
                         time_ms: time,
-                        driving: true,
+                        driving: !sea_air,
                         pos,
                         heading_deg: hdg,
                         speed: spd,
@@ -855,6 +862,24 @@ mod tests {
         };
         let voice = Phrasebook::new();
         evaluate(&session, &|_| &voice, &[Said { time_ms: 5_000, run: 0, say }])
+    }
+
+    #[test]
+    fn sea_air_car_lines_replay_as_on_foot_and_land_keeps_its_cues() {
+        let log = |kind: &str| {
+            format!(
+                "CAR gt=1000 handle=1 model=00000001 had_bit=Some(false) in=true entering=false kind={kind}\n\
+                 T run=1 t=0 gt=1000 pos=0.0,0.0,0.0 hdg=0.0 spd=0.0 fog=0 rain=0\n\
+                 T run=1 t=100 gt=1100 pos=0.0,1.0,0.0 hdg=0.0 spd=10.0 fog=0 rain=0\n"
+            )
+        };
+        let voice = Phrasebook::from([(navpack::phrase::GPS_CONNECTED, 1_000)]);
+        let sea = Session::parse(&log("sea_air"));
+        let (said, _) = sea.replay(&voice);
+        assert!(said.is_empty(), "{said:?}");
+        let land = Session::parse(&log("land"));
+        let (said, _) = land.replay(&voice);
+        assert_eq!(said.iter().map(|s| (s.time_ms, s.say.event)).collect::<Vec<_>>(), [(1_000, Event::GpsConnected)]);
     }
 
     #[test]

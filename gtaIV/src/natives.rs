@@ -105,6 +105,9 @@ mod h {
     pub const GET_PLAYER_ID: u32 = 0x62E319C6;
     pub const HAS_MODEL_LOADED: u32 = 0x4E61480A;
     pub const IS_CAR_DEAD: u32 = 0x2AAB340A;
+    pub const IS_THIS_MODEL_A_BOAT: u32 = 0x43CC0913;
+    pub const IS_THIS_MODEL_A_HELI: u32 = 0x62EA75E0;
+    pub const IS_THIS_MODEL_A_PLANE: u32 = 0x176F4D4C;
     pub const IS_CHAR_IN_ANY_CAR: u32 = 0x71184DA3;
     pub const IS_PLAYER_PLAYING: u32 = 0x08274BA4;
     pub const MARK_CAR_AS_NO_LONGER_NEEDED: u32 = 0x20C76FD1;
@@ -200,6 +203,12 @@ pub fn car_model(veh: u32) -> u32 {
     let mut m = 0u32;
     call(h::GET_CAR_MODEL, &[veh, p(&mut m)]);
     m
+}
+/// The game's own model classes. Hashes are from gta4-rtx `src/gta4/modules/natives.hpp`.
+pub fn model_is_sea_air(model: u32) -> bool {
+    [h::IS_THIS_MODEL_A_BOAT, h::IS_THIS_MODEL_A_HELI, h::IS_THIS_MODEL_A_PLANE]
+        .into_iter()
+        .any(|hash| truthy(call(hash, &[model])))
 }
 pub fn is_char_getting_in_to_a_car(ped: u32) -> bool {
     truthy(call(h::IS_CHAR_GETTING_IN_TO_A_CAR, &[ped]))

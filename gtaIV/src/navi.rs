@@ -166,6 +166,8 @@ impl RouteRoads {
     }
 }
 
+type CarSample = (u32, u32, bool, bool, bool);
+
 pub struct Navi {
     settings: Settings,
     /// Installed voices (id, display name, archive) by id; a voice loads when a car first speaks in it.
@@ -185,7 +187,7 @@ pub struct Navi {
     last_prune: u32,
     /// Logs every route slot change, for checking test runs against the route.
     pub trace: bool,
-    car_seen: Option<(u32, Option<bool>, bool, bool)>,
+    car_seen: Option<(u32, Option<bool>, bool, bool, bool)>,
     /// The name of the street of the named road node nearest the car, and when it was looked up.
     street: String,
     street_read: Option<u32>,
@@ -412,15 +414,25 @@ impl Navi {
 
     /// Switches to voice `id` the way the switch key does, for the test driver.
     pub fn switch_to(&mut self, ped: u32, now: u32, id: &str) {
-        self.sync_car(ped, now);
+        let sample = Self::sample_car(ped);
+        self.sync_car(sample, now);
         if self.ensure_voice(id) {
             self.apply_switch(now, id.to_owned());
         }
     }
 
+    fn sample_car(ped: u32) -> CarSample {
+        let in_car = n::is_char_in_any_car(ped);
+        let car = if in_car { n::car_char_is_using(ped) } else { 0 };
+        let model = if car != 0 { n::car_model(car) } else { 0 };
+        let sea_air = car != 0 && n::model_is_sea_air(model);
+        (car, model, sea_air, in_car, n::is_char_getting_in_to_a_car(ped))
+    }
+
     /// Notices the car the player got into (or left) and returns it, 0 on foot.
-    fn sync_car(&mut self, ped: u32, now: u32) -> u32 {
-        let car = if n::is_char_in_any_car(ped) { n::car_char_is_using(ped) } else { 0 };
+    fn sync_car(&mut self, sample: CarSample, now: u32) -> u32 {
+        let (car, _, sea_air, _, _) = sample;
+        let car = if sea_air { 0 } else { car };
         if car == 0 {
             self.car = None;
         } else if self.car != Some(car) {
@@ -432,8 +444,8 @@ impl Navi {
 
     /// Switches the current car, and only it, to the next voice pack and plays the new voice's preview; nothing
     /// on foot.
-    pub fn next_voice(&mut self, ped: u32, now: u32) {
-        self.sync_car(ped, now);
+    fn next_voice(&mut self, sample: CarSample, now: u32) {
+        self.sync_car(sample, now);
         let Some(current) = self.car.and_then(|c| self.cars.voice(c)).map(str::to_owned) else { return };
         loop {
             if self.ids.is_empty() {
@@ -472,14 +484,14 @@ impl Navi {
 
     /// Logs the car the player uses whenever it, its +0xF16 "has been owned" bit (set by any use, so diagnostic
     /// only) or the player's state in it changes.
-    fn observe_car(&mut self, ped: u32, now: u32) {
-        let car = n::car_char_is_using(ped);
-        let state = (car, world::owned_by_player(car), n::is_char_in_any_car(ped), n::is_char_getting_in_to_a_car(ped));
+    fn observe_car(&mut self, sample: CarSample, now: u32) {
+        let (car, model, sea_air, in_car, entering) = sample;
+        let state = (car, world::owned_by_player(car), in_car, entering, sea_air);
         if self.car_seen != Some(state) {
             self.car_seen = Some(state);
-            let model = if car != 0 { n::car_model(car) } else { 0 };
             log!(
-                "CAR gt={now} handle={car} model={model:08X} had_bit={:?} in={} entering={}",
+                "CAR gt={now} handle={car} model={model:08X} kind={} had_bit={:?} in={} entering={}",
+                if sea_air { "sea_air" } else { "land" },
                 state.1,
                 state.2,
                 state.3
@@ -502,10 +514,11 @@ impl Navi {
             }
             log!("FOCUS gt={now} focused={focused} gain={}", self.gain());
         }
-        self.observe_car(ped, now);
+        let car_sample = Self::sample_car(ped);
+        self.observe_car(car_sample, now);
         let key = key_pressed(self.settings.switch_key);
         if key && !self.key_was_down {
-            self.next_voice(ped, now);
+            self.next_voice(car_sample, now);
         }
         self.key_was_down = key;
 
@@ -518,7 +531,7 @@ impl Navi {
             self.cars.note_owned(car);
         }
 
-        let car = self.sync_car(ped, now);
+        let car = self.sync_car(car_sample, now);
         let driving = car != 0;
         let pos = n::char_coordinates(ped);
         let (heading_deg, speed) = if car != 0 { (n::car_heading(car), n::car_speed(car)) } else { (0.0, 0.0) };
