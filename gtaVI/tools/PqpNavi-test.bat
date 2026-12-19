@@ -96,15 +96,13 @@ set "HOST_FILES=%TEST_FILES% PqpNavi.log"
 set "INSTALLED=%BACKUP%\installed\PqpNavi6.dll"
 call :engine "%ENGINE%" || exit /b 1
 
+if "%~1"=="__supervise" goto supervise
+
 set "TEST_SOURCE=%STATE%"
 if defined PQPNAVI_TEST_FILES set "TEST_SOURCE=%PQPNAVI_TEST_FILES%"
 
-if "%~1"=="__supervise" goto supervise
-
 if /i "%MODE%"=="collect" if defined COLLECT_DRY_RUN (
-    call :collect_check || exit /b 1
-    call :collect_plan
-    exit /b
+    call :collect_check
     if errorlevel 1 exit /b 1
     call :collect_plan
     if errorlevel 1 exit /b 1
