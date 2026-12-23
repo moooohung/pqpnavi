@@ -6,6 +6,8 @@ GTA IV와 GTA 6에서 카카오내비 앱 목소리로 한국어 길안내를 �
 - 저장소: https://github.com/moooohung/pqpnavi
 - 라이선스: AGPL-3.0-or-later
 
+[![GTA6 pororo navigation](https://i.ytimg.com/vi/3SXaSopyBGw/hqdefault.jpg)](https://www.youtube.com/watch?v=3SXaSopyBGw)
+
 ## 프로젝트 구조
 
 Rust로 작성되었으며, 한 저장소에 공용 엔진과 각 게임용 연결부가 포함되어 있습니다.
