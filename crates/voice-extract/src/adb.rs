@@ -455,6 +455,19 @@ pub fn is_complete_dlc_name(name: &str) -> bool {
     lower.ends_with(".dlc") && !lower.ends_with("_info.dlc") && !lower.ends_with("_temp.dlc")
 }
 
+/// Returns true if an adb device serial represents an emulator (`host:port` or `emulator-NNNN`).
+pub fn is_emulator_serial(serial: &str) -> bool {
+    serial.contains(':') || serial.starts_with("emulator-")
+}
+
+/// Filter applied when automatically choosing among connected ready devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceFilter {
+    Any,
+    PhoneOnly,
+    EmulatorOnly,
+}
+
 pub struct AdbPullResult {
     pub serial: String,
     pub apk_files: Vec<PathBuf>,
@@ -479,12 +492,14 @@ pub fn probe_devices(adb: &Path, connect_addrs: &[String]) -> Result<Vec<DeviceI
 /// plus the installed app's own APK files into `staging_dir`.
 ///
 /// When `target_serial` is `Some`, that exact ready device is used.
-/// When `None` and multiple ready devices exist, the first device with KakaoNavi installed is chosen.
+/// When `None` and multiple ready devices exist, the first device matching `filter`
+/// with KakaoNavi installed is chosen.
 pub fn pull_from_device(
     adb: &Path,
     staging_dir: &Path,
     connect_addrs: &[String],
     target_serial: Option<&str>,
+    filter: DeviceFilter,
 ) -> Result<AdbPullResult, String> {
     let mut guard = AdbServerGuard::acquire(adb);
     guard.mark_invoked();
@@ -500,7 +515,7 @@ pub fn pull_from_device(
                 .into(),
         );
     }
-    let serial = select_device(adb, &devices, target_serial)?;
+    let serial = select_device(adb, &devices, target_serial, filter)?;
     let serial = serial.as_str();
 
     let mut notices = Vec::new();
@@ -518,7 +533,7 @@ pub fn pull_from_device(
             continue;
         }
         for entry in String::from_utf8_lossy(&out.stdout).lines().map(str::trim) {
-            if !is_complete_dlc_name(entry) || !seen_dlc_names.insert(entry.to_string()) {
+            if !is_complete_dlc_name(entry) || !crate::archive::is_safe_id(entry) || seen_dlc_names.contains(entry) {
                 continue;
             }
             let remote_file = format!("{remote_dir}/{entry}");
@@ -528,6 +543,7 @@ pub fn pull_from_device(
                 && pr.status.success()
                 && local_file.is_file()
             {
+                seen_dlc_names.insert(entry.to_string());
                 extra_dlc_files.push(local_file);
             }
         }
@@ -544,7 +560,10 @@ pub fn pull_from_device(
                     continue;
                 };
                 for entry in listing.lines().map(str::trim) {
-                    if !is_complete_dlc_name(entry) || !seen_dlc_names.insert(entry.to_string()) {
+                    if !is_complete_dlc_name(entry)
+                        || !crate::archive::is_safe_id(entry)
+                        || seen_dlc_names.contains(entry)
+                    {
                         continue;
                     }
                     let remote_file = format!("{remote_dir}/{entry}");
@@ -553,6 +572,7 @@ pub fn pull_from_device(
                         && !bytes.is_empty()
                         && std::fs::write(&local_file, &bytes).is_ok()
                     {
+                        seen_dlc_names.insert(entry.to_string());
                         extra_dlc_files.push(local_file);
                         internal_count += 1;
                     }
@@ -609,7 +629,12 @@ pub fn pull_from_device(
     })
 }
 
-fn select_device(adb: &Path, devices: &[DeviceInfo], target_serial: Option<&str>) -> Result<String, String> {
+fn select_device(
+    adb: &Path,
+    devices: &[DeviceInfo],
+    target_serial: Option<&str>,
+    filter: DeviceFilter,
+) -> Result<String, String> {
     if let Some(wanted) = target_serial {
         let dev = devices
             .iter()
@@ -623,13 +648,28 @@ fn select_device(adb: &Path, devices: &[DeviceInfo], target_serial: Option<&str>
         }
         return Ok(dev.serial.clone());
     }
-    let ready: Vec<&DeviceInfo> = devices.iter().filter(|d| d.state == "device").collect();
+    let ready: Vec<&DeviceInfo> = devices
+        .iter()
+        .filter(|d| d.state == "device")
+        .filter(|d| match filter {
+            DeviceFilter::Any => true,
+            DeviceFilter::PhoneOnly => !is_emulator_serial(&d.serial),
+            DeviceFilter::EmulatorOnly => is_emulator_serial(&d.serial),
+        })
+        .collect();
     if ready.is_empty() {
         let states: Vec<String> = devices.iter().map(|d| format!("{} ({})", d.serial, d.state)).collect();
-        return Err(format!(
-            "사용 가능한 기기가 없습니다: {}. 휴대폰 화면에서 'USB 디버깅 허용'을 눌러 주세요.",
-            states.join(", ")
-        ));
+        let kind = match filter {
+            DeviceFilter::Any => "기기가",
+            DeviceFilter::PhoneOnly => "휴대폰이",
+            DeviceFilter::EmulatorOnly => "에뮬레이터가",
+        };
+        let hint = if filter != DeviceFilter::EmulatorOnly && devices.iter().any(|d| d.state == "unauthorized") {
+            " 휴대폰 화면에서 'USB 디버깅 허용'을 눌러 주세요."
+        } else {
+            ""
+        };
+        return Err(format!("사용 가능한 {kind} 없습니다: {}.{hint}", states.join(", ")));
     }
     if ready.len() == 1 {
         return Ok(ready[0].serial.clone());

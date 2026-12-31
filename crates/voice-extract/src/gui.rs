@@ -9,7 +9,10 @@ use std::thread;
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, RichText};
 
-use crate::adb::{discover_emulator_ports, discover_emulator_roots, find_adb, probe_devices, pull_from_device};
+use crate::adb::{
+    DeviceFilter, discover_emulator_ports, discover_emulator_roots, find_adb, is_emulator_serial, probe_devices,
+    pull_from_device,
+};
 use crate::archive::{ExtractedBundle, collect_from_paths};
 use crate::output::detect_mod_dir;
 use crate::{ExtractReport, strings, write_selected};
@@ -33,7 +36,7 @@ pub struct GuiLaunchOptions {
 }
 
 #[derive(Clone, Debug)]
-enum SourceEntry {
+pub enum SourceEntry {
     Device { serial: String, state: String, is_emulator: bool },
     Local { path: PathBuf },
 }
@@ -81,10 +84,17 @@ struct DoneSummary {
     target_voices_dir: PathBuf,
 }
 
-enum WorkerEvent {
+#[derive(Clone, Debug)]
+pub enum ScanSource {
+    Device { serial: String, state: String },
+    LocalPaths(Vec<PathBuf>),
+}
+
+pub enum WorkerEvent {
     Progress { current: usize, total: usize, label: String },
     SourcesRefreshed { adb_path: Option<PathBuf>, sources: Vec<SourceEntry> },
     ScanFinished { bundle: ExtractedBundle, notices: Vec<String>, unrooted_device: bool },
+    ScanCancelled,
     ExtractFinished { report: ExtractReport, target_voices_dir: PathBuf, cancelled: bool },
     Error { title: String, detail: String },
 }
@@ -247,7 +257,7 @@ impl VoiceExtractApp {
                 let emu_addrs = discover_emulator_ports(&discover_emulator_roots());
                 if let Ok(devices) = probe_devices(adb, &emu_addrs) {
                     for d in devices {
-                        let is_emulator = d.serial.contains(':');
+                        let is_emulator = is_emulator_serial(&d.serial);
                         updated.push(SourceEntry::Device { serial: d.serial, state: d.state, is_emulator });
                     }
                 }
@@ -275,7 +285,7 @@ impl VoiceExtractApp {
         });
     }
 
-    fn start_scan(&mut self, source: SourceEntry) {
+    fn start_scan(&mut self, source: ScanSource) {
         if self.worker_rx.is_some() {
             return;
         }
@@ -288,73 +298,8 @@ impl VoiceExtractApp {
         self.notices.clear();
 
         thread::spawn(move || {
-            let mut input_paths = Vec::new();
-            let mut notices = Vec::new();
-            let mut unrooted_device = false;
-            let mut staging_dir: Option<PathBuf> = None;
-
-            match source {
-                SourceEntry::Device { serial, state, .. } => {
-                    if state == "unauthorized" {
-                        let _ = tx.send(WorkerEvent::Error {
-                            title: strings::SOURCE_DEVICE_UNAUTHORIZED.into(),
-                            detail: strings::ERROR_UNAUTHORIZED_DETAIL.into(),
-                        });
-                        return;
-                    }
-                    let Some(adb) = adb_path else {
-                        let _ = tx.send(WorkerEvent::Error {
-                            title: strings::ERROR_TITLE.into(),
-                            detail: strings::SOURCE_ADB_MISSING.into(),
-                        });
-                        return;
-                    };
-                    let dir = std::env::temp_dir().join(format!("pqpnavi-gui-scan-{}", std::process::id()));
-                    let _ = std::fs::create_dir_all(&dir);
-                    let addrs = if serial.contains(':') { vec![serial.clone()] } else { Vec::new() };
-                    match pull_from_device(&adb, &dir, &addrs, Some(serial.as_str())) {
-                        Ok(pulled) => {
-                            input_paths.extend(pulled.apk_files);
-                            input_paths.extend(pulled.extra_dlc_files);
-                            notices = pulled.notices;
-                            unrooted_device = !pulled.used_root;
-                            staging_dir = Some(dir);
-                        }
-                        Err(detail) => {
-                            let _ = std::fs::remove_dir_all(&dir);
-                            let _ = tx.send(WorkerEvent::Error {
-                                title: strings::ERROR_TITLE.into(),
-                                detail: format!("{detail}\n{}", strings::ERROR_NO_DEVICE_NEXT),
-                            });
-                            return;
-                        }
-                    }
-                }
-                SourceEntry::Local { path } => {
-                    input_paths.push(path);
-                }
-            }
-
-            if cancel.load(Ordering::Relaxed) {
-                if let Some(dir) = staging_dir {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
-                return;
-            }
-
-            let res = collect_from_paths(&input_paths);
-            if let Some(dir) = staging_dir {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-
-            match res {
-                Ok(bundle) => {
-                    let _ = tx.send(WorkerEvent::ScanFinished { bundle, notices, unrooted_device });
-                }
-                Err(detail) => {
-                    let _ = tx.send(WorkerEvent::Error { title: strings::ERROR_TITLE.into(), detail });
-                }
-            }
+            let ev = run_scan_worker(source, adb_path.as_deref(), &cancel);
+            let _ = tx.send(ev);
         });
     }
 
@@ -455,9 +400,17 @@ impl VoiceExtractApp {
 
     fn poll_worker(&mut self, ctx: &egui::Context) {
         let mut events = Vec::new();
+        let mut disconnected = false;
         if let Some(rx) = &self.worker_rx {
-            while let Ok(ev) = rx.try_recv() {
-                events.push(ev);
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
         }
         let mut finished = false;
@@ -477,6 +430,10 @@ impl VoiceExtractApp {
                     self.notices = notices;
                     self.bundle = Some(Arc::new(Mutex::new(bundle)));
                     self.phase = AppPhase::Idle;
+                    finished = true;
+                }
+                WorkerEvent::ScanCancelled => {
+                    self.phase = AppPhase::Cancelled;
                     finished = true;
                 }
                 WorkerEvent::ExtractFinished { report, target_voices_dir, cancelled } => {
@@ -512,6 +469,17 @@ impl VoiceExtractApp {
                 }
             }
         }
+        if disconnected && !finished {
+            if self.cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                self.phase = AppPhase::Cancelled;
+            } else {
+                self.phase = AppPhase::Error {
+                    title: strings::ERROR_TITLE.into(),
+                    detail: "작업이 예기치 않게 종료되었습니다.".into(),
+                };
+            }
+            finished = true;
+        }
         if finished {
             self.worker_rx = None;
             self.cancel_flag = None;
@@ -522,14 +490,19 @@ impl VoiceExtractApp {
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        let mut paths = Vec::new();
         for file in dropped {
             let path = file.path().to_path_buf();
             let exists = self.sources.iter().any(|s| matches!(s, SourceEntry::Local { path: p } if p == &path));
             if !exists {
                 self.sources.push(SourceEntry::Local { path: path.clone() });
             }
-            self.start_scan(SourceEntry::Local { path });
+            paths.push(path);
         }
+        self.start_scan(ScanSource::LocalPaths(paths));
     }
 
     fn handle_screenshot(&mut self, ctx: &egui::Context) {
@@ -585,17 +558,22 @@ impl eframe::App for VoiceExtractApp {
                         && let Some(dir) =
                             rfd::FileDialog::new().set_title(strings::DIALOG_PICK_FOLDER_TITLE).pick_folder()
                     {
-                        self.sources.push(SourceEntry::Local { path: dir.clone() });
-                        self.start_scan(SourceEntry::Local { path: dir });
+                        if !self.sources.iter().any(|s| matches!(s, SourceEntry::Local { path } if path == &dir)) {
+                            self.sources.push(SourceEntry::Local { path: dir.clone() });
+                        }
+                        self.start_scan(ScanSource::LocalPaths(vec![dir]));
                     }
                     if ui.button(strings::BTN_PICK_FILES).clicked()
                         && let Some(files) =
                             rfd::FileDialog::new().set_title(strings::DIALOG_PICK_FILES_TITLE).pick_files()
+                        && !files.is_empty()
                     {
-                        for f in files {
-                            self.sources.push(SourceEntry::Local { path: f.clone() });
-                            self.start_scan(SourceEntry::Local { path: f });
+                        for f in &files {
+                            if !self.sources.iter().any(|s| matches!(s, SourceEntry::Local { path } if path == f)) {
+                                self.sources.push(SourceEntry::Local { path: f.clone() });
+                            }
                         }
+                        self.start_scan(ScanSource::LocalPaths(files));
                     }
                 });
             });
@@ -632,7 +610,11 @@ impl eframe::App for VoiceExtractApp {
                     self.sources.remove(idx);
                 }
                 if let Some(src) = to_scan {
-                    self.start_scan(src);
+                    let scan_source = match src {
+                        SourceEntry::Device { serial, state, .. } => ScanSource::Device { serial, state },
+                        SourceEntry::Local { path } => ScanSource::LocalPaths(vec![path]),
+                    };
+                    self.start_scan(scan_source);
                 }
             }
             let has_local_source = self.sources.iter().any(|s| matches!(s, SourceEntry::Local { .. }));
@@ -846,6 +828,68 @@ fn open_folder(path: &Path) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
     #[cfg(not(windows))]
     let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+/// Run a scan outside the UI thread; testable without opening a window.
+pub fn run_scan_worker(source: ScanSource, adb_path: Option<&Path>, cancel: &AtomicBool) -> WorkerEvent {
+    let mut input_paths = Vec::new();
+    let mut notices = Vec::new();
+    let mut unrooted_device = false;
+    let mut _staging_guard = None;
+
+    match source {
+        ScanSource::Device { serial, state } => {
+            if state == "unauthorized" {
+                return WorkerEvent::Error {
+                    title: strings::SOURCE_DEVICE_UNAUTHORIZED.into(),
+                    detail: strings::ERROR_UNAUTHORIZED_DETAIL.into(),
+                };
+            }
+            let Some(adb) = adb_path else {
+                return WorkerEvent::Error {
+                    title: strings::ERROR_TITLE.into(),
+                    detail: strings::SOURCE_ADB_MISSING.into(),
+                };
+            };
+            let staging = match tempfile::Builder::new().prefix("pqpnavi-gui-scan-").tempdir() {
+                Ok(dir) => dir,
+                Err(e) => {
+                    return WorkerEvent::Error {
+                        title: strings::ERROR_TITLE.into(),
+                        detail: format!("임시 폴더를 만들지 못했습니다: {e}"),
+                    };
+                }
+            };
+            let addrs = if serial.contains(':') { vec![serial.clone()] } else { Vec::new() };
+            match pull_from_device(adb, staging.path(), &addrs, Some(serial.as_str()), DeviceFilter::Any) {
+                Ok(pulled) => {
+                    input_paths.extend(pulled.apk_files);
+                    input_paths.extend(pulled.extra_dlc_files);
+                    notices = pulled.notices;
+                    unrooted_device = !pulled.used_root;
+                    _staging_guard = Some(staging);
+                }
+                Err(detail) => {
+                    return WorkerEvent::Error {
+                        title: strings::ERROR_TITLE.into(),
+                        detail: format!("{detail}\n{}", strings::ERROR_NO_DEVICE_NEXT),
+                    };
+                }
+            }
+        }
+        ScanSource::LocalPaths(paths) => {
+            input_paths.extend(paths);
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return WorkerEvent::ScanCancelled;
+    }
+
+    match collect_from_paths(&input_paths) {
+        Ok(bundle) => WorkerEvent::ScanFinished { bundle, notices, unrooted_device },
+        Err(detail) => WorkerEvent::Error { title: strings::ERROR_TITLE.into(), detail },
+    }
 }
 
 /// Show the missing-adb notice only when no adb is found and no local file or device source is active.

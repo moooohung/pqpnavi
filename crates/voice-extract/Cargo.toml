@@ -14,10 +14,8 @@ eframe = { version = "0.38.1", default-features = false, features = ["accesskit"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 navpack = { path = "../navpack" }
 rfd = { version = "0.18.0", default-features = false }
-zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-
-[dev-dependencies]
 tempfile = "3.27.0"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]
 sysinfo = "0.40.5"

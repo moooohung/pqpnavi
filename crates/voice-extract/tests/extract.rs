@@ -2,13 +2,14 @@ use std::io::{Cursor, Write};
 
 use navpack::Archive;
 use pqpnavi_voice_extract::adb::{
-    AdbServerGuard, discover_emulator_ports, find_adb_in_install_roots, is_complete_dlc_name,
-    mumu_port_from_instance_name, parse_adb_devices, parse_mumu_adb_host_port, parse_pm_paths, pull_from_device,
+    AdbServerGuard, DeviceFilter, discover_emulator_ports, find_adb_in_install_roots, is_complete_dlc_name,
+    is_emulator_serial, mumu_port_from_instance_name, parse_adb_devices, parse_mumu_adb_host_port, parse_pm_paths,
+    pull_from_device,
 };
-use pqpnavi_voice_extract::archive::{DEFAULT_VOICE_ID, collect_from_paths, is_safe_id};
-use pqpnavi_voice_extract::arsc::parse_raw_resource_paths;
-use pqpnavi_voice_extract::gui::should_show_adb_missing_notice;
-use pqpnavi_voice_extract::output::{WriteStatus, detect_mod_dir};
+use pqpnavi_voice_extract::archive::{DEFAULT_VOICE_ID, MAX_TSV_BYTES, collect_from_paths, is_safe_id};
+use pqpnavi_voice_extract::arsc::{parse_raw_resource_paths, parse_raw_resource_paths_checked};
+use pqpnavi_voice_extract::gui::{ScanSource, WorkerEvent, run_scan_worker, should_show_adb_missing_notice};
+use pqpnavi_voice_extract::output::{WriteStatus, detect_mod_dir, update_voices_tsv, write_file_atomic};
 use pqpnavi_voice_extract::write_bundle;
 use tempfile::tempdir;
 use zip::write::SimpleFileOptions;
@@ -331,7 +332,8 @@ fn main() {{
     assert!(status.success(), "failed to compile fake adb");
 
     let staging = tmp.path().join("staging");
-    let pulled = pull_from_device(&fake_exe, &staging, &["127.0.0.1:7555".to_string()], None).unwrap();
+    let pulled =
+        pull_from_device(&fake_exe, &staging, &["127.0.0.1:7555".to_string()], None, DeviceFilter::Any).unwrap();
     assert!(pulled.used_root);
     assert_eq!(pulled.extra_dlc_files.len(), 1);
 
@@ -491,7 +493,7 @@ fn main() {{
     assert!(status.success(), "failed to compile fake su adb");
 
     let staging = tmp.path().join("staging");
-    let pulled = pull_from_device(&fake_exe, &staging, &[], Some("127.0.0.1:16384")).unwrap();
+    let pulled = pull_from_device(&fake_exe, &staging, &[], Some("127.0.0.1:16384"), DeviceFilter::Any).unwrap();
     assert!(pulled.used_root);
     assert_eq!(pulled.serial, "127.0.0.1:16384");
     assert_eq!(pulled.extra_dlc_files.len(), 1);
@@ -551,12 +553,13 @@ fn main() {{
     assert!(status.success(), "failed to compile fake multi adb");
 
     let staging_auto = tmp.path().join("staging_auto");
-    let pulled = pull_from_device(&fake_exe, &staging_auto, &[], None).unwrap();
+    let pulled = pull_from_device(&fake_exe, &staging_auto, &[], None, DeviceFilter::Any).unwrap();
     assert_eq!(pulled.serial, "dev-has-navi");
     assert_eq!(pulled.extra_dlc_files.len(), 1);
 
     let staging_explicit = tmp.path().join("staging_explicit");
-    let err = pull_from_device(&fake_exe, &staging_explicit, &[], Some("dev-no-navi")).err().unwrap();
+    let err =
+        pull_from_device(&fake_exe, &staging_explicit, &[], Some("dev-no-navi"), DeviceFilter::Any).err().unwrap();
     assert!(err.contains("dev-no-navi"), "unexpected error: {err}");
 }
 
@@ -567,4 +570,162 @@ fn prints_discovered_emulator_roots_and_adb_on_this_pc() {
     let adb = pqpnavi_voice_extract::adb::find_adb(None);
     println!("DISCOVERED_ROOTS: {roots:?}");
     println!("DISCOVERED_ADB: {adb:?}");
+}
+
+#[test]
+fn scan_worker_returns_cancelled_event_and_scans_multiple_files() {
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = tempdir().unwrap();
+    let a = tmp.path().join("voice_a.dlc");
+    let b = tmp.path().join("voice_b.dlc");
+    std::fs::write(&a, synthetic_dlc(&[(300, synthetic_mp3(4))])).unwrap();
+    std::fs::write(&b, synthetic_dlc(&[(300, synthetic_mp3(5))])).unwrap();
+
+    let cancelled = AtomicBool::new(true);
+    let ev = run_scan_worker(ScanSource::LocalPaths(vec![a.clone(), b.clone()]), None, &cancelled);
+    assert!(matches!(ev, WorkerEvent::ScanCancelled));
+
+    let not_cancelled = AtomicBool::new(false);
+    let ev = run_scan_worker(ScanSource::LocalPaths(vec![a, b]), None, &not_cancelled);
+    match ev {
+        WorkerEvent::ScanFinished { bundle, .. } => {
+            assert!(bundle.voices.contains_key("voice_a"));
+            assert!(bundle.voices.contains_key("voice_b"));
+        }
+        _ => panic!("expected ScanFinished"),
+    }
+}
+
+#[test]
+fn adb_rejects_unsafe_dlc_names_and_falls_back_after_failed_external_pull() {
+    let tmp = tempdir().unwrap();
+    let dl_file = tmp.path().join("voice_fallback.dlc");
+    std::fs::write(&dl_file, synthetic_dlc(&[(300, synthetic_mp3(4))])).unwrap();
+
+    let fake_src = tmp.path().join("fake_fallback_adb.rs");
+    let fake_exe = tmp.path().join(if cfg!(windows) { "fake_fallback_adb.exe" } else { "fake_fallback_adb" });
+    let src = format!(
+        r#"use std::env;
+use std::io::Write;
+fn main() {{
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args == ["devices"] {{
+        println!("List of devices attached\nemulator-5554\tdevice");
+        return;
+    }}
+    let joined = args.join(" ");
+    if joined.ends_with("shell id") {{
+        println!("uid=0(root) gid=0(root)");
+        return;
+    }}
+    if joined.contains("shell ls -1 /sdcard/Android/data/com.locnall.KimGiSa/files/KakaoNavi/KakaoNaviSDK/DlContent") {{
+        println!("..\\escape.dlc\nvoice_fallback.dlc");
+        return;
+    }}
+    if joined.contains(" pull ") {{
+        // Simulate external pull failure (also catches unsafe names if attempted).
+        assert!(!joined.contains("escape.dlc"), "unsafe name should never be pulled: {{}}", joined);
+        std::process::exit(1);
+    }}
+    if joined.contains("ls -1") && joined.contains("/data/user/0/") {{
+        println!("../evil.dlc\n..\\evil2.dlc\nvoice_fallback.dlc");
+        return;
+    }}
+    if joined.contains("exec-out cat") {{
+        assert!(!joined.contains("evil"), "unsafe name should never be read: {{}}", joined);
+        if joined.contains("voice_fallback.dlc") {{
+            let bytes = std::fs::read({:?}).unwrap();
+            std::io::stdout().write_all(&bytes).unwrap();
+            return;
+        }}
+    }}
+    std::process::exit(1);
+}}
+"#,
+        dl_file.to_string_lossy().into_owned()
+    );
+    std::fs::write(&fake_src, src).unwrap();
+    let status = std::process::Command::new("rustc")
+        .args([&fake_src.to_string_lossy(), "-o", &fake_exe.to_string_lossy()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to compile fake fallback adb");
+
+    assert!(is_emulator_serial("emulator-5554"));
+    assert!(is_emulator_serial("127.0.0.1:7555"));
+    assert!(!is_emulator_serial("R3CM9012345"));
+
+    let staging = tmp.path().join("staging");
+    let pulled = pull_from_device(&fake_exe, &staging, &[], None, DeviceFilter::EmulatorOnly).unwrap();
+    assert_eq!(pulled.serial, "emulator-5554");
+    assert_eq!(pulled.extra_dlc_files.len(), 1);
+    assert_eq!(pulled.extra_dlc_files[0].file_name().unwrap(), "voice_fallback.dlc");
+
+    let err = pull_from_device(&fake_exe, &staging, &[], None, DeviceFilter::PhoneOnly).err().unwrap();
+    assert!(err.contains("휴대폰"), "unexpected error: {err}");
+}
+
+#[test]
+fn arsc_rejects_zero_and_tiny_chunk_sizes_without_looping() {
+    // Top-level RES_TABLE_TYPE (0x0002), header_size=12, total_size=20.
+    let mut zero_chunk = Vec::new();
+    zero_chunk.extend_from_slice(&0x0002u16.to_le_bytes());
+    zero_chunk.extend_from_slice(&12u16.to_le_bytes());
+    zero_chunk.extend_from_slice(&20u32.to_le_bytes());
+    zero_chunk.extend_from_slice(&1u32.to_le_bytes());
+    // Child chunk with chunk_size = 0 (would infinite-loop without guard).
+    zero_chunk.extend_from_slice(&0x0001u16.to_le_bytes());
+    zero_chunk.extend_from_slice(&8u16.to_le_bytes());
+    zero_chunk.extend_from_slice(&0u32.to_le_bytes());
+    assert!(parse_raw_resource_paths_checked(&zero_chunk).is_err());
+    assert!(parse_raw_resource_paths(&zero_chunk).is_empty());
+
+    // Child chunk with header_size = 4 (< 8).
+    let mut tiny_header = zero_chunk.clone();
+    tiny_header[14..16].copy_from_slice(&4u16.to_le_bytes());
+    tiny_header[16..20].copy_from_slice(&8u32.to_le_bytes());
+    assert!(parse_raw_resource_paths_checked(&tiny_header).is_err());
+}
+
+#[test]
+fn archive_rejects_oversized_entry_by_actual_bytes_read() {
+    let tmp = tempdir().unwrap();
+    let zip_path = tmp.path().join("oversized.zip");
+    let buf = Cursor::new(Vec::new());
+    let mut zw = ZipWriter::new(buf);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    zw.start_file("voices.tsv", opts).unwrap();
+    let oversized = vec![b'a'; (MAX_TSV_BYTES as usize) + 1024];
+    zw.write_all(&oversized).unwrap();
+    let data = zw.finish().unwrap().into_inner();
+    std::fs::write(&zip_path, data).unwrap();
+
+    let bundle = collect_from_paths(&[&zip_path]).unwrap();
+    assert!(bundle.skipped.iter().any(|s| s.contains("허용 한도")), "expected size limit skip: {:?}", bundle.skipped);
+}
+
+#[test]
+fn output_preserves_existing_tsv_and_does_not_clobber() {
+    use std::collections::BTreeMap;
+
+    let tmp = tempdir().unwrap();
+    let tsv_path = tmp.path().join("voices.tsv");
+    let original = "# header comment\r\n\r\nvoice_a\t이름 A\r\n";
+    std::fs::write(&tsv_path, original).unwrap();
+
+    let mut new_names = BTreeMap::new();
+    new_names.insert("voice_a".to_string(), "다른 이름".to_string());
+    new_names.insert("voice_b".to_string(), "이름 B".to_string());
+
+    let status = update_voices_tsv(tmp.path(), &new_names, false).unwrap();
+    assert_eq!(status, Some(WriteStatus::Overwritten));
+    let updated = std::fs::read_to_string(&tsv_path).unwrap();
+    assert!(updated.starts_with(original), "existing bytes changed: {updated:?}");
+    assert!(updated.ends_with("voice_b\t이름 B\n"), "missing appended row: {updated:?}");
+
+    let target = tmp.path().join("sample.dlc");
+    assert_eq!(write_file_atomic(&target, b"first", false).unwrap(), WriteStatus::Written);
+    assert_eq!(write_file_atomic(&target, b"second", false).unwrap(), WriteStatus::SkippedExisting);
+    assert_eq!(std::fs::read(&target).unwrap(), b"first");
 }

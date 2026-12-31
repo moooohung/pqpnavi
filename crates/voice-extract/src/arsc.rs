@@ -15,12 +15,20 @@ const FLAG_OFFSET16: u8 = 0x02;
 
 /// Maps raw resource names (e.g. `"default_snd"`, `"snd_0"`) to archive paths (e.g. `"res/ab.mp3"`).
 pub fn parse_raw_resource_paths(data: &[u8]) -> HashMap<String, String> {
+    parse_raw_resource_paths_checked(data).unwrap_or_default()
+}
+
+/// Same as [`parse_raw_resource_paths`], but returns an error on malformed chunk headers.
+pub fn parse_raw_resource_paths_checked(data: &[u8]) -> Result<HashMap<String, String>, String> {
     let mut result = HashMap::new();
     let Some((header_type, header_size, total_size)) = read_chunk_header(data, 0) else {
-        return result;
+        return Ok(result);
     };
-    if header_type != RES_TABLE_TYPE || total_size > data.len() || header_size < 12 {
-        return result;
+    if header_type != RES_TABLE_TYPE {
+        return Ok(result);
+    }
+    if header_size < 12 || total_size < header_size || total_size > data.len() {
+        return Err(format!("잘못된 resources.arsc 헤더 크기 (header={header_size}, total={total_size})."));
     }
     let data = &data[..total_size];
     let mut global_strings = Vec::new();
@@ -30,8 +38,10 @@ pub fn parse_raw_resource_paths(data: &[u8]) -> HashMap<String, String> {
         let Some((chunk_type, chunk_header_size, chunk_size)) = read_chunk_header(data, pos) else {
             break;
         };
-        if chunk_size < chunk_header_size || pos + chunk_size > data.len() {
-            break;
+        if chunk_header_size < 8 || chunk_size < chunk_header_size || pos + chunk_size > data.len() {
+            return Err(format!(
+                "잘못된 resources.arsc 청크 크기 (offset={pos}, header={chunk_header_size}, size={chunk_size})."
+            ));
         }
         let chunk = &data[pos..pos + chunk_size];
         match chunk_type {
@@ -41,19 +51,24 @@ pub fn parse_raw_resource_paths(data: &[u8]) -> HashMap<String, String> {
                 }
             }
             RES_TABLE_PACKAGE_TYPE => {
-                parse_package(chunk, chunk_header_size, &global_strings, &mut result);
+                parse_package(chunk, chunk_header_size, &global_strings, &mut result)?;
             }
             _ => {}
         }
         pos += chunk_size;
     }
-    result
+    Ok(result)
 }
 
-fn parse_package(chunk: &[u8], header_size: usize, global_strings: &[String], out: &mut HashMap<String, String>) {
+fn parse_package(
+    chunk: &[u8],
+    header_size: usize,
+    global_strings: &[String],
+    out: &mut HashMap<String, String>,
+) -> Result<(), String> {
     // ResTable_package header needs at least 284 bytes (header + id + name[256] + typeStrings + lastPublicType + keyStrings + lastPublicKey).
     if header_size < 284 || chunk.len() < header_size {
-        return;
+        return Ok(());
     }
     let type_strings_off = read_u32(chunk, 268).unwrap_or(0) as usize;
     let key_strings_off = read_u32(chunk, 276).unwrap_or(0) as usize;
@@ -65,8 +80,10 @@ fn parse_package(chunk: &[u8], header_size: usize, global_strings: &[String], ou
         let Some((c_type, c_header_size, c_size)) = read_chunk_header(chunk, pos) else {
             break;
         };
-        if c_size < c_header_size || pos + c_size > chunk.len() {
-            break;
+        if c_header_size < 8 || c_size < c_header_size || pos + c_size > chunk.len() {
+            return Err(format!(
+                "잘못된 resources.arsc 패키지 청크 크기 (offset={pos}, header={c_header_size}, size={c_size})."
+            ));
         }
         if c_type == RES_TABLE_TYPE_TYPE {
             parse_type_chunk(
@@ -80,6 +97,7 @@ fn parse_package(chunk: &[u8], header_size: usize, global_strings: &[String], ou
         }
         pos += c_size;
     }
+    Ok(())
 }
 
 fn parse_type_chunk(

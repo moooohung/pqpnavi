@@ -13,6 +13,14 @@ use crate::output::parse_voices_tsv;
 
 pub const DEFAULT_VOICE_ID: &str = "snd_default_woman_kor";
 
+/// Read limits based on measured real KakaoNavi voice packs
+/// (largest real `.dlc` observed: ~16 MiB; full 36-file set: ~121 MiB).
+pub const MAX_DLC_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_EFFECT_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_ARSC_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_TSV_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_NESTED_APK_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Built-in display names declared in the KakaoNavi app itself.
 pub const BUILTIN_VOICE_NAMES: &[(&str, &str)] = &[
     ("snd_default_woman_kor", "기본음성 (여성, 국문)"),
@@ -213,14 +221,16 @@ fn read_zip_archive<R: Read + Seek>(
 
     // First pass: resolve raw resource names from resources.arsc if present.
     let mut arsc_raw_paths = BTreeMap::new();
-    if let Ok(arsc_entry) = zip.by_name("resources.arsc")
+    if let Ok(mut arsc_entry) = zip.by_name("resources.arsc")
         && !arsc_entry.encrypted()
     {
-        let mut buf = Vec::new();
-        if arsc_entry.take(64 * 1024 * 1024).read_to_end(&mut buf).is_ok() {
-            for (res_name, res_path) in parse_raw_resource_paths(&buf) {
-                arsc_raw_paths.insert(res_path, res_name);
+        match read_entry_bounded(&mut arsc_entry, MAX_ARSC_BYTES, &format!("{archive_label}!/resources.arsc")) {
+            Ok(buf) => {
+                for (res_name, res_path) in parse_raw_resource_paths(&buf) {
+                    arsc_raw_paths.insert(res_path, res_name);
+                }
             }
+            Err(msg) => bundle.skipped.push(msg),
         }
     }
 
@@ -262,9 +272,11 @@ fn read_zip_archive<R: Read + Seek>(
 
         // Nested APK inside APKM / XAPK / split bundle.
         if lower.ends_with(".apk") && depth < 2 {
-            let mut buf = Vec::new();
-            if entry.read_to_end(&mut buf).is_ok() {
-                let _ = read_zip_archive(Cursor::new(buf), &entry_label, depth + 1, bundle, tsv_names);
+            match read_entry_bounded(&mut entry, MAX_NESTED_APK_BYTES, &entry_label) {
+                Ok(buf) => {
+                    let _ = read_zip_archive(Cursor::new(buf), &entry_label, depth + 1, bundle, tsv_names);
+                }
+                Err(msg) => bundle.skipped.push(msg),
             }
             continue;
         }
@@ -276,14 +288,16 @@ fn read_zip_archive<R: Read + Seek>(
         // Check resources.arsc mapping first (handles obfuscated resource filenames like `res/ab.mp3`).
         if let Some(res_name) = arsc_raw_paths.get(&entry_name) {
             if res_name == "default_snd" {
-                if let Some(bytes) = read_entry_bytes(&mut entry) {
-                    bundle.insert_voice(DEFAULT_VOICE_ID.to_string(), bytes, &entry_label);
+                match read_entry_bounded(&mut entry, MAX_DLC_BYTES, &entry_label) {
+                    Ok(bytes) => bundle.insert_voice(DEFAULT_VOICE_ID.to_string(), bytes, &entry_label),
+                    Err(msg) => bundle.skipped.push(msg),
                 }
                 continue;
             }
             if let Some(effect_name) = match_effect_name(res_name) {
-                if let Some(bytes) = read_entry_bytes(&mut entry) {
-                    bundle.insert_effect(effect_name, bytes, &entry_label);
+                match read_entry_bounded(&mut entry, MAX_EFFECT_BYTES, &entry_label) {
+                    Ok(bytes) => bundle.insert_effect(effect_name, bytes, &entry_label),
+                    Err(msg) => bundle.skipped.push(msg),
                 }
                 continue;
             }
@@ -291,8 +305,9 @@ fn read_zip_archive<R: Read + Seek>(
 
         // Direct path/name checks.
         if file_name == "default_snd" || file_name.starts_with("default_snd.") {
-            if let Some(bytes) = read_entry_bytes(&mut entry) {
-                bundle.insert_voice(DEFAULT_VOICE_ID.to_string(), bytes, &entry_label);
+            match read_entry_bounded(&mut entry, MAX_DLC_BYTES, &entry_label) {
+                Ok(bytes) => bundle.insert_voice(DEFAULT_VOICE_ID.to_string(), bytes, &entry_label),
+                Err(msg) => bundle.skipped.push(msg),
             }
             continue;
         }
@@ -303,25 +318,31 @@ fn read_zip_archive<R: Read + Seek>(
             }
             let stem = entry_name.rsplit('/').next().unwrap_or(&entry_name);
             let stem = stem.strip_suffix(".dlc").or_else(|| stem.strip_suffix(".DLC")).unwrap_or(stem);
-            if let Some(bytes) = read_entry_bytes(&mut entry) {
-                bundle.insert_voice(stem.to_string(), bytes, &entry_label);
+            match read_entry_bounded(&mut entry, MAX_DLC_BYTES, &entry_label) {
+                Ok(bytes) => bundle.insert_voice(stem.to_string(), bytes, &entry_label),
+                Err(msg) => bundle.skipped.push(msg),
             }
             continue;
         }
 
         if let Some(effect_name) = match_effect_name(file_name) {
-            if let Some(bytes) = read_entry_bytes(&mut entry) {
-                bundle.insert_effect(effect_name, bytes, &entry_label);
+            match read_entry_bounded(&mut entry, MAX_EFFECT_BYTES, &entry_label) {
+                Ok(bytes) => bundle.insert_effect(effect_name, bytes, &entry_label),
+                Err(msg) => bundle.skipped.push(msg),
             }
             continue;
         }
 
         if file_name == "voices.tsv" {
-            let mut text = String::new();
-            if entry.read_to_string(&mut text).is_ok() {
-                for (id, name) in parse_voices_tsv(&text) {
-                    tsv_names.entry(id).or_insert(name);
+            match read_entry_bounded(&mut entry, MAX_TSV_BYTES, &entry_label) {
+                Ok(bytes) => {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        for (id, name) in parse_voices_tsv(&text) {
+                            tsv_names.entry(id).or_insert(name);
+                        }
+                    }
                 }
+                Err(msg) => bundle.skipped.push(msg),
             }
         }
     }
@@ -329,10 +350,17 @@ fn read_zip_archive<R: Read + Seek>(
     Ok(())
 }
 
-fn read_entry_bytes(entry: &mut impl Read) -> Option<Vec<u8>> {
+fn read_entry_bounded(entry: &mut impl Read, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
-    entry.read_to_end(&mut buf).ok()?;
-    Some(buf)
+    let limit = max_bytes.saturating_add(1);
+    entry.take(limit).read_to_end(&mut buf).map_err(|e| format!("{label}: 항목을 읽지 못했습니다 ({e})."))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{label}: 파일 크기가 허용 한도({} MiB)를 넘어 건너뛰었습니다.",
+            max_bytes / (1024 * 1024)
+        ));
+    }
+    Ok(buf)
 }
 
 fn is_interesting_entry(

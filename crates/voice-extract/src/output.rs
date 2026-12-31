@@ -1,12 +1,11 @@
 //! Safe atomic output writing, `voices.tsv` merging, and game mod folder detection.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+use tempfile::NamedTempFile;
 
 /// Outcome of writing a single output file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,36 +15,33 @@ pub enum WriteStatus {
     SkippedExisting,
 }
 
-/// Write `bytes` to `dest` atomically (staging file in same directory + rename).
+/// Write `bytes` to `dest` atomically (temp file in same directory + persist).
 ///
 /// Existing files are left untouched unless `overwrite` is true.
 pub fn write_file_atomic(dest: &Path, bytes: &[u8], overwrite: bool) -> Result<WriteStatus, String> {
-    let existed = dest.exists();
-    if existed && !overwrite {
+    if !overwrite && dest.exists() {
         return Ok(WriteStatus::SkippedExisting);
     }
     let parent = dest.parent().ok_or_else(|| format!("상위 폴더를 확인할 수 없습니다: {}", dest.display()))?;
     fs::create_dir_all(parent).map_err(|e| format!("폴더를 만들지 못했습니다 ({}): {e}", parent.display()))?;
 
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = dest.file_name().map_or_else(|| "file".to_string(), |n| n.to_string_lossy().into_owned());
-    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, dest)?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
+    let mut tmp = NamedTempFile::new_in(parent)
+        .map_err(|e| format!("임시 파일을 만들지 못했습니다 ({}): {e}", dest.display()))?;
+    if let Err(e) = tmp.write_all(bytes).and_then(|()| tmp.as_file().sync_all()) {
         return Err(format!("파일을 저장하지 못했습니다 ({}): {e}", dest.display()));
     }
 
-    Ok(if existed { WriteStatus::Overwritten } else { WriteStatus::Written })
+    if overwrite {
+        let existed = dest.exists();
+        tmp.persist(dest).map_err(|e| format!("파일을 저장하지 못했습니다 ({}): {}", dest.display(), e.error))?;
+        Ok(if existed { WriteStatus::Overwritten } else { WriteStatus::Written })
+    } else {
+        match tmp.persist_noclobber(dest) {
+            Ok(_) => Ok(WriteStatus::Written),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(WriteStatus::SkippedExisting),
+            Err(e) => Err(format!("파일을 저장하지 못했습니다 ({}): {}", dest.display(), e.error)),
+        }
+    }
 }
 
 /// Parse `id<TAB>name` lines from a `voices.tsv` string.
@@ -78,17 +74,43 @@ pub fn update_voices_tsv(
         return Ok(None);
     }
     let dest = voices_dir.join("voices.tsv");
-    let existing_text = match fs::read_to_string(&dest) {
-        Ok(t) => Some(t),
+    let existing_bytes = match fs::read(&dest) {
+        Ok(b) => Some(b),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("기존 voices.tsv를 읽지 못했습니다 ({}): {e}", dest.display())),
     };
+    if !overwrite && let Some(raw) = &existing_bytes {
+        let existing_text = String::from_utf8_lossy(raw);
+        let existing_map = parse_voices_tsv(&existing_text);
+        let mut additions = Vec::new();
+        for (id, name) in new_names {
+            if !existing_map.contains_key(id) {
+                additions.push((id, name));
+            }
+        }
+        if additions.is_empty() {
+            return Ok(None);
+        }
+        let mut out = raw.clone();
+        if !out.is_empty() && !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+        for (id, name) in additions {
+            out.extend_from_slice(id.as_bytes());
+            out.push(b'\t');
+            out.extend_from_slice(name.as_bytes());
+            out.push(b'\n');
+        }
+        let status = write_file_atomic(&dest, &out, true)?;
+        return Ok(Some(if status == WriteStatus::Written { WriteStatus::Overwritten } else { status }));
+    }
+
+    let existing_text = existing_bytes.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
     let mut merged = existing_text.as_deref().map(parse_voices_tsv).unwrap_or_default();
     let mut changed = false;
     for (id, name) in new_names {
         match merged.get(id) {
             Some(old) if old == name => {}
-            Some(_) if !overwrite => {}
             _ => {
                 merged.insert(id.clone(), name.clone());
                 changed = true;

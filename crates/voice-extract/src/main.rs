@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
-use pqpnavi_voice_extract::adb::{discover_emulator_ports, discover_emulator_roots, find_adb, pull_from_device};
+use pqpnavi_voice_extract::adb::{
+    DeviceFilter, discover_emulator_ports, discover_emulator_roots, find_adb, pull_from_device,
+};
 use pqpnavi_voice_extract::archive::{ExtractedBundle, collect_from_paths};
 use pqpnavi_voice_extract::gui::{DemoState, GuiLaunchOptions, run_gui};
 use pqpnavi_voice_extract::output::{WriteStatus, detect_mod_dir};
@@ -139,9 +141,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 .to_string()
         })?;
         println!("adb 경로: {}", adb_path.display());
-        let staging = TempDirGuard::new()?;
+        let staging = tempfile::Builder::new()
+            .prefix("pqpnavi-voice-extract-")
+            .tempdir()
+            .map_err(|e| format!("임시 폴더를 만들지 못했습니다: {e}"))?;
+        let filter = if cli.phone && !cli.emulator {
+            DeviceFilter::PhoneOnly
+        } else if cli.emulator && !cli.phone {
+            DeviceFilter::EmulatorOnly
+        } else {
+            DeviceFilter::Any
+        };
         println!("기기/에뮬레이터에서 카카오내비 내려받은 목소리와 설치 파일을 가져오는 중...");
-        let pulled = pull_from_device(&adb_path, &staging.0, &connect_addrs, None)?;
+        let pulled = pull_from_device(&adb_path, staging.path(), &connect_addrs, None, filter)?;
         println!("사용한 기기: {}", pulled.serial);
         input_paths.extend(pulled.apk_files);
         input_paths.extend(pulled.extra_dlc_files);
@@ -239,20 +251,4 @@ fn default_search_roots() -> Vec<PathBuf> {
         }
     }
     roots
-}
-
-struct TempDirGuard(PathBuf);
-
-impl TempDirGuard {
-    fn new() -> Result<Self, String> {
-        let dir = std::env::temp_dir().join(format!("pqpnavi-voice-extract-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("임시 폴더를 만들지 못했습니다: {e}"))?;
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
