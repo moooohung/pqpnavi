@@ -655,6 +655,7 @@ fn main() {{
     assert!(is_emulator_serial("emulator-5554"));
     assert!(is_emulator_serial("127.0.0.1:7555"));
     assert!(!is_emulator_serial("R3CM9012345"));
+    assert!(!is_emulator_serial("192.168.0.12:5555"));
 
     let staging = tmp.path().join("staging");
     let pulled = pull_from_device(&fake_exe, &staging, &[], None, DeviceFilter::EmulatorOnly).unwrap();

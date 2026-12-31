@@ -886,7 +886,11 @@ pub fn run_scan_worker(source: ScanSource, adb_path: Option<&Path>, cancel: &Ato
         return WorkerEvent::ScanCancelled;
     }
 
-    match collect_from_paths(&input_paths) {
+    let collected = collect_from_paths(&input_paths);
+    if cancel.load(Ordering::Relaxed) {
+        return WorkerEvent::ScanCancelled;
+    }
+    match collected {
         Ok(bundle) => WorkerEvent::ScanFinished { bundle, notices, unrooted_device },
         Err(detail) => WorkerEvent::Error { title: strings::ERROR_TITLE.into(), detail },
     }

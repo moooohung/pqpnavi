@@ -455,9 +455,10 @@ pub fn is_complete_dlc_name(name: &str) -> bool {
     lower.ends_with(".dlc") && !lower.ends_with("_info.dlc") && !lower.ends_with("_temp.dlc")
 }
 
-/// Returns true if an adb device serial represents an emulator (`host:port` or `emulator-NNNN`).
+/// Returns true for an emulator on this PC (`127.0.0.1:port`, `localhost:port` or `emulator-NNNN`).
+/// Any other `host:port` is a phone connected over Wi-Fi.
 pub fn is_emulator_serial(serial: &str) -> bool {
-    serial.contains(':') || serial.starts_with("emulator-")
+    ["127.0.0.1:", "localhost:", "emulator-"].iter().any(|prefix| serial.starts_with(prefix))
 }
 
 /// Filter applied when automatically choosing among connected ready devices.

@@ -16,6 +16,8 @@ pub const DEFAULT_VOICE_ID: &str = "snd_default_woman_kor";
 /// Read limits based on measured real KakaoNavi voice packs
 /// (largest real `.dlc` observed: ~16 MiB; full 36-file set: ~121 MiB).
 pub const MAX_DLC_BYTES: u64 = 64 * 1024 * 1024;
+/// All voices of one import stay in memory of a 32-bit process.
+pub const MAX_TOTAL_VOICE_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_EFFECT_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_ARSC_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_TSV_BYTES: u64 = 4 * 1024 * 1024;
@@ -80,6 +82,13 @@ impl ExtractedBundle {
             return;
         }
         if self.voices.contains_key(&id) {
+            return;
+        }
+        if self.voices.values().map(Vec::len).sum::<usize>() + bytes.len() > MAX_TOTAL_VOICE_BYTES {
+            self.skipped.push(format!(
+                "{source_label}: 목소리 전체 크기가 허용 한도({} MiB)를 넘어 건너뛰었습니다.",
+                MAX_TOTAL_VOICE_BYTES / (1024 * 1024)
+            ));
             return;
         }
         match Archive::parse(bytes.clone()) {
