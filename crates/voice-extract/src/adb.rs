@@ -1,0 +1,744 @@
+//! USB phone and PC Android emulator `adb` integration for collecting the user's own
+//! KakaoNavi downloaded voices (`.dlc`) and installed APK files.
+//!
+//! Never roots, patches, exploits, or starts an emulator. Internal storage is only read
+//! when the device or emulator already has root enabled by its owner.
+
+use std::collections::BTreeSet;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Default local TCP address used by the Android adb server.
+pub const DEFAULT_ADB_SERVER_ADDR: &str = "127.0.0.1:5037";
+
+/// MuMuPlayer base adb port for instance 0 (`16384 + 32 * n`).
+pub const MUMU_BASE_ADB_PORT: u16 = 16384;
+pub const MUMU_PORT_STEP: u16 = 32;
+
+/// Known emulator process names (without `.exe`).
+const EMULATOR_PROCESS_NAMES: &[&str] = &[
+    "MuMuPlayer",
+    "MuMuNxMain",
+    "MuMuNxDevice",
+    "MuMuVMMHeadless",
+    "NemuPlayer",
+    "dnplayer",
+    "LDPlayer",
+    "HD-Player",
+    "Nox",
+    "MEmu",
+];
+
+/// Known emulator keywords matched against Windows uninstall registry entries.
+const EMULATOR_REGISTRY_KEYWORDS: &[&str] = &["mumu", "ldplayer", "bluestacks", "nox", "memu"];
+
+fn new_cmd(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+pub const KAKAONAVI_PACKAGE: &str = "com.locnall.KimGiSa";
+
+/// App-private internal storage directories confirmed from the decompiled app
+/// (`getFilesDir() + "/KakaoNavi/KakaoNaviSDK/DlContent/"`).
+pub const INTERNAL_DLC_DIRS: &[&str] = &[
+    "/data/user/0/com.locnall.KimGiSa/files/KakaoNavi/KakaoNaviSDK/DlContent",
+    "/data/data/com.locnall.KimGiSa/files/KakaoNavi/KakaoNaviSDK/DlContent",
+];
+
+/// External app directories that Android/adb may allow reading without root.
+pub const EXTERNAL_DLC_DIRS: &[&str] = &[
+    "/sdcard/Android/data/com.locnall.KimGiSa/files/KakaoNavi/KakaoNaviSDK/DlContent",
+    "/sdcard/Android/data/com.locnall.KimGiSa/files/KNSDK",
+];
+
+/// Default local adb ports used by common Windows Android emulators.
+pub const EMULATOR_ADB_PORTS: &[&str] = &[
+    "127.0.0.1:7555",  // MuMuPlayer
+    "127.0.0.1:16384", // MuMuPlayer 12
+    "127.0.0.1:5555",  // Standard / BlueStacks / LDPlayer
+    "127.0.0.1:62001", // Nox
+    "127.0.0.1:21503", // MEmu
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    pub serial: String,
+    pub state: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootMode {
+    None,
+    Direct,
+    Su,
+}
+
+/// Locate `adb` from: explicit path -> running server's `adb.exe` (when port 5037 is active) ->
+/// `PATH` -> running emulator process folders -> uninstall registry `InstallLocation` ->
+/// Android SDK & fixed fallback list.
+pub fn find_adb(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    #[cfg(windows)]
+    if is_adb_server_running()
+        && let Some(running) = running_adb_exe_path()
+    {
+        return Some(running);
+    }
+    let exe_name = if cfg!(windows) { "adb.exe" } else { "adb" };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let running_roots = running_emulator_install_roots();
+        if let Some(found) = find_adb_in_install_roots(&running_roots) {
+            return Some(found);
+        }
+        let reg_roots = registry_emulator_install_roots();
+        if let Some(found) = find_adb_in_install_roots(&reg_roots) {
+            return Some(found);
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let cand = PathBuf::from(local).join("Android").join("Sdk").join("platform-tools").join("adb.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        for root in fixed_emulator_roots() {
+            if let Some(found) = find_adb_in_install_roots(std::slice::from_ref(&root)) {
+                return Some(found);
+            }
+        }
+        for cand in [r"C:\platform-tools\adb.exe", r"C:\Android\platform-tools\adb.exe"] {
+            let path = PathBuf::from(cand);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Search emulator install roots (including `nx_main`, `nx_device/<ver>/shell`, and `shell`).
+pub fn find_adb_in_install_roots(roots: &[PathBuf]) -> Option<PathBuf> {
+    for root in roots {
+        for dir in candidate_root_ancestors(root) {
+            for rel in ["adb.exe", "HD-Adb.exe", "nox_adb.exe", "shell/adb.exe", "nx_main/adb.exe"] {
+                let cand = dir.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            let nx_device = dir.join("nx_device");
+            if let Ok(entries) = std::fs::read_dir(&nx_device) {
+                let mut versions: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+                versions.sort_by(|a, b| b.cmp(a));
+                for ver_dir in versions {
+                    let cand = ver_dir.join("shell").join("adb.exe");
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn candidate_root_ancestors(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut cur = Some(path.to_path_buf());
+    for _ in 0..4 {
+        let Some(p) = cur else { break };
+        if p.is_dir() && !out.contains(&p) {
+            out.push(p.clone());
+        }
+        cur = p.parent().map(Path::to_path_buf);
+    }
+    out
+}
+
+/// Discover local emulator adb `HOST:PORT` targets from installed emulator folders,
+/// falling back to `EMULATOR_ADB_PORTS`.
+pub fn discover_emulator_ports(install_roots: &[PathBuf]) -> Vec<String> {
+    let mut ports = Vec::new();
+    let mut push_unique = |addr: String| {
+        if !ports.iter().any(|p| p == &addr) {
+            ports.push(addr);
+        }
+    };
+
+    for root in install_roots {
+        for dir in candidate_root_ancestors(root) {
+            let vms_dir = dir.join("vms");
+            let Ok(entries) = std::fs::read_dir(&vms_dir) else {
+                continue;
+            };
+            let mut dirs: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
+            dirs.sort();
+            for vm_dir in dirs {
+                let vm_cfg = vm_dir.join("configs").join("vm_config.json");
+                if let Ok(text) = std::fs::read_to_string(&vm_cfg)
+                    && let Some(port) = parse_mumu_adb_host_port(&text)
+                {
+                    push_unique(format!("127.0.0.1:{port}"));
+                    continue;
+                }
+                if let Some(name) = vm_dir.file_name().and_then(|n| n.to_str())
+                    && let Some(port) = mumu_port_from_instance_name(name)
+                {
+                    push_unique(format!("127.0.0.1:{port}"));
+                }
+            }
+        }
+    }
+
+    for fallback in EMULATOR_ADB_PORTS {
+        push_unique((*fallback).to_string());
+    }
+    ports
+}
+
+/// Collect all discoverable emulator install roots (running processes, registry, fixed fallbacks).
+pub fn discover_emulator_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    #[cfg(windows)]
+    {
+        for p in running_emulator_install_roots()
+            .into_iter()
+            .chain(registry_emulator_install_roots())
+            .chain(fixed_emulator_roots())
+        {
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+    roots
+}
+
+/// Extract `nat.port_forward.adb.host_port` from MuMu `vm_config.json` text.
+pub fn parse_mumu_adb_host_port(json_text: &str) -> Option<u16> {
+    let adb_idx = json_text.find("\"adb\"")?;
+    let rest = &json_text[adb_idx..];
+    let brace_start = rest.find('{')?;
+    let brace_end = rest[brace_start..].find('}')?;
+    let block = &rest[brace_start..brace_start + brace_end];
+    let key_idx = block.find("\"host_port\"")?;
+    let after_key = &block[key_idx + "\"host_port\"".len()..];
+    let colon_idx = after_key.find(':')?;
+    let val = after_key[colon_idx + 1..].trim_start();
+    let digits: String = if let Some(quoted) = val.strip_prefix('"') {
+        quoted.chars().take_while(|c| c.is_ascii_digit()).collect()
+    } else {
+        val.chars().take_while(|c| c.is_ascii_digit()).collect()
+    };
+    digits.parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+/// Compute `16384 + 32 * n` from a MuMu instance folder name like `MuMuPlayerGlobal-15.0-2`.
+pub fn mumu_port_from_instance_name(name: &str) -> Option<u16> {
+    if !name.to_ascii_lowercase().contains("mumu") {
+        return None;
+    }
+    let suffix = name.rsplit('-').next()?;
+    let idx: u16 = suffix.parse().ok()?;
+    MUMU_BASE_ADB_PORT.checked_add(idx.checked_mul(MUMU_PORT_STEP)?)
+}
+
+#[cfg(windows)]
+fn fixed_emulator_roots() -> Vec<PathBuf> {
+    [
+        r"C:\Program Files\Netease\MuMuPlayer",
+        r"C:\Program Files\Netease\MuMuPlayer-12.0",
+        r"C:\Program Files\Netease\MuMuPlayerGlobal-12.0",
+        r"C:\LDPlayer\LDPlayer9",
+        r"C:\LDPlayer\LDPlayer4.0",
+        r"C:\Program Files\BlueStacks_nxt",
+        r"C:\Program Files (x86)\Nox\bin",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect()
+}
+
+#[cfg(windows)]
+fn refresh_processes_with_exe() -> Option<sysinfo::System> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut sys = System::new().ok()?;
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+    Some(sys)
+}
+
+/// Find the executable path of a currently running `adb.exe` process (works from 32-bit WoW64).
+#[cfg(windows)]
+pub fn running_adb_exe_path() -> Option<PathBuf> {
+    let sys = refresh_processes_with_exe()?;
+    for process in sys.processes().values() {
+        let name = process.name().to_string_lossy();
+        if name.eq_ignore_ascii_case("adb.exe")
+            && let Some(exe) = process.exe()
+            && exe.is_file()
+        {
+            return Some(exe.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn running_emulator_install_roots() -> Vec<PathBuf> {
+    let Some(sys) = refresh_processes_with_exe() else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for process in sys.processes().values() {
+        let name = process.name().to_string_lossy();
+        let stem = name.strip_suffix(".exe").or_else(|| name.strip_suffix(".EXE")).unwrap_or(&name);
+        if !EMULATOR_PROCESS_NAMES.iter().any(|n| n.eq_ignore_ascii_case(stem)) {
+            continue;
+        }
+        if let Some(exe) = process.exe()
+            && let Some(parent) = exe.parent()
+        {
+            let dir = parent.to_path_buf();
+            if !roots.contains(&dir) {
+                roots.push(dir);
+            }
+        }
+    }
+    roots
+}
+
+#[cfg(windows)]
+fn registry_emulator_install_roots() -> Vec<PathBuf> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+
+    const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+    let mut roots = Vec::new();
+
+    let scan_root = |parent: &RegKey, out: &mut Vec<PathBuf>| {
+        for name in parent.enum_keys().filter_map(Result::ok) {
+            let Ok(sub) = parent.open_subkey_with_flags(&name, KEY_READ) else {
+                continue;
+            };
+            let key_matches = EMULATOR_REGISTRY_KEYWORDS.iter().any(|k| name.to_ascii_lowercase().contains(k));
+            let display_name: String = sub.get_value("DisplayName").unwrap_or_default();
+            let name_matches = EMULATOR_REGISTRY_KEYWORDS.iter().any(|k| display_name.to_ascii_lowercase().contains(k));
+            if !(key_matches || name_matches) {
+                continue;
+            }
+            let Ok(loc) = sub.get_value::<String, _>("InstallLocation") else {
+                continue;
+            };
+            let cleaned = loc.trim().trim_matches('"');
+            if !cleaned.is_empty() {
+                let path = PathBuf::from(cleaned);
+                if !out.contains(&path) {
+                    out.push(path);
+                }
+            }
+        }
+    };
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    for flags in [KEY_READ | KEY_WOW64_64KEY, KEY_READ | KEY_WOW64_32KEY] {
+        if let Ok(uninstall) = hklm.open_subkey_with_flags(UNINSTALL_KEY, flags) {
+            scan_root(&uninstall, &mut roots);
+        }
+    }
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(uninstall) = hkcu.open_subkey_with_flags(UNINSTALL_KEY, KEY_READ) {
+        scan_root(&uninstall, &mut roots);
+    }
+    roots
+}
+
+/// Safe TCP check that does NOT start or stop an adb server.
+pub fn is_adb_server_running() -> bool {
+    let Ok(addr) = DEFAULT_ADB_SERVER_ADDR.parse::<SocketAddr>() else {
+        return false;
+    };
+    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+}
+
+/// Stops an adb server on drop ONLY if this tool started it (i.e. it was not running beforehand).
+pub struct AdbServerGuard<'a> {
+    adb: &'a Path,
+    server_was_running: bool,
+    invoked: bool,
+}
+
+impl<'a> AdbServerGuard<'a> {
+    /// Create a guard using a live TCP check on `127.0.0.1:5037`.
+    pub fn acquire(adb: &'a Path) -> Self {
+        Self::new_with_state(adb, is_adb_server_running())
+    }
+
+    /// Create a guard with an explicit pre-existing server state (useful for tests).
+    pub fn new_with_state(adb: &'a Path, server_was_running: bool) -> Self {
+        Self { adb, server_was_running, invoked: false }
+    }
+
+    /// Record that an adb command that may launch the server was executed.
+    pub fn mark_invoked(&mut self) {
+        self.invoked = true;
+    }
+
+    /// Returns whether dropping this guard will invoke `adb kill-server`.
+    pub fn will_kill_on_drop(&self) -> bool {
+        !self.server_was_running && self.invoked
+    }
+}
+
+impl Drop for AdbServerGuard<'_> {
+    fn drop(&mut self) {
+        if self.will_kill_on_drop() {
+            let _ = new_cmd(self.adb).arg("kill-server").output();
+        }
+    }
+}
+
+/// Parse output of `adb devices`.
+pub fn parse_adb_devices(output: &str) -> Vec<DeviceInfo> {
+    let mut devices = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("List of devices") || line.starts_with('*') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        if let (Some(serial), Some(state)) = (parts.next(), parts.next()) {
+            devices.push(DeviceInfo { serial: serial.to_string(), state: state.to_string() });
+        }
+    }
+    devices
+}
+
+/// Parse output of `adb shell pm path <package>`.
+pub fn parse_pm_paths(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            trimmed.strip_prefix("package:").map(|p| p.trim().to_string()).filter(|p| !p.is_empty())
+        })
+        .collect()
+}
+
+/// Returns true for downloaded voice `.dlc` filenames (skipping `_info.dlc` and `_temp.dlc`).
+pub fn is_complete_dlc_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".dlc") && !lower.ends_with("_info.dlc") && !lower.ends_with("_temp.dlc")
+}
+
+/// Returns true for an emulator on this PC (`127.0.0.1:port`, `localhost:port` or `emulator-NNNN`).
+/// Any other `host:port` is a phone connected over Wi-Fi.
+pub fn is_emulator_serial(serial: &str) -> bool {
+    ["127.0.0.1:", "localhost:", "emulator-"].iter().any(|prefix| serial.starts_with(prefix))
+}
+
+/// Filter applied when automatically choosing among connected ready devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceFilter {
+    Any,
+    PhoneOnly,
+    EmulatorOnly,
+}
+
+pub struct AdbPullResult {
+    pub serial: String,
+    pub apk_files: Vec<PathBuf>,
+    pub extra_dlc_files: Vec<PathBuf>,
+    pub notices: Vec<String>,
+    pub used_root: bool,
+}
+
+/// List currently connected adb devices without pulling files.
+/// When `try_emulator_ports` is true, attempts local emulator connects first.
+pub fn probe_devices(adb: &Path, connect_addrs: &[String]) -> Result<Vec<DeviceInfo>, String> {
+    let mut guard = AdbServerGuard::acquire(adb);
+    guard.mark_invoked();
+    for addr in connect_addrs {
+        let _ = new_cmd(adb).args(["connect", addr]).output();
+    }
+    let out = run_adb(adb, &["devices"])?;
+    Ok(parse_adb_devices(&out))
+}
+
+/// Pull downloaded `.dlc` files (external, and internal if root is already enabled)
+/// plus the installed app's own APK files into `staging_dir`.
+///
+/// When `target_serial` is `Some`, that exact ready device is used.
+/// When `None` and multiple ready devices exist, the first device matching `filter`
+/// with KakaoNavi installed is chosen.
+pub fn pull_from_device(
+    adb: &Path,
+    staging_dir: &Path,
+    connect_addrs: &[String],
+    target_serial: Option<&str>,
+    filter: DeviceFilter,
+) -> Result<AdbPullResult, String> {
+    let mut guard = AdbServerGuard::acquire(adb);
+    guard.mark_invoked();
+    for addr in connect_addrs {
+        let _ = new_cmd(adb).args(["connect", addr]).output();
+    }
+
+    let devices_out = run_adb(adb, &["devices"])?;
+    let devices = parse_adb_devices(&devices_out);
+    if devices.is_empty() {
+        return Err(
+            "연결된 안드로이드 기기나 에뮬레이터가 없습니다. USB 디버깅 허용 상태 또는 에뮬레이터 실행 여부를 확인해 주세요."
+                .into(),
+        );
+    }
+    let serial = select_device(adb, &devices, target_serial, filter)?;
+    let serial = serial.as_str();
+
+    let mut notices = Vec::new();
+    let mut extra_dlc_files = Vec::new();
+    let mut seen_dlc_names = BTreeSet::new();
+    let dlc_dir = staging_dir.join("downloaded");
+    std::fs::create_dir_all(&dlc_dir).map_err(|e| format!("임시 폴더를 만들지 못했습니다: {e}"))?;
+
+    // Route 1: external app folder readable via adb without root.
+    for remote_dir in EXTERNAL_DLC_DIRS {
+        let Ok(out) = new_cmd(adb).args(["-s", serial, "shell", "ls", "-1", remote_dir]).output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        for entry in String::from_utf8_lossy(&out.stdout).lines().map(str::trim) {
+            if !is_complete_dlc_name(entry) || !crate::archive::is_safe_id(entry) || seen_dlc_names.contains(entry) {
+                continue;
+            }
+            let remote_file = format!("{remote_dir}/{entry}");
+            let local_file = dlc_dir.join(entry);
+            if let Ok(pr) =
+                new_cmd(adb).args(["-s", serial, "pull", &remote_file, &local_file.to_string_lossy()]).output()
+                && pr.status.success()
+                && local_file.is_file()
+            {
+                seen_dlc_names.insert(entry.to_string());
+                extra_dlc_files.push(local_file);
+            }
+        }
+    }
+
+    // Route 2: internal app storage (`getFilesDir()`), only if root is ALREADY enabled.
+    let root_mode = detect_existing_root(adb, serial);
+    let mut internal_count = 0usize;
+    match root_mode {
+        RootMode::Direct | RootMode::Su => {
+            for remote_dir in INTERNAL_DLC_DIRS {
+                let ls_cmd = format!("ls -1 {}", shell_single_quote(remote_dir));
+                let Some(listing) = run_root_stdout(adb, serial, root_mode, &ls_cmd) else {
+                    continue;
+                };
+                for entry in listing.lines().map(str::trim) {
+                    if !is_complete_dlc_name(entry)
+                        || !crate::archive::is_safe_id(entry)
+                        || seen_dlc_names.contains(entry)
+                    {
+                        continue;
+                    }
+                    let remote_file = format!("{remote_dir}/{entry}");
+                    let local_file = dlc_dir.join(entry);
+                    if let Some(bytes) = read_root_file(adb, serial, root_mode, &remote_file)
+                        && !bytes.is_empty()
+                        && std::fs::write(&local_file, &bytes).is_ok()
+                    {
+                        seen_dlc_names.insert(entry.to_string());
+                        extra_dlc_files.push(local_file);
+                        internal_count += 1;
+                    }
+                }
+            }
+            if internal_count > 0 {
+                notices.push(format!(
+                    "이미 켜져 있는 루트 권한을 이용해 내부 앱 저장소에서 내려받은 목소리 {internal_count}개를 가져왔습니다."
+                ));
+            } else {
+                notices.push(
+                    "내부 앱 저장소에 접근했으나 내려받은 목소리(.dlc)가 없습니다. 카카오내비 앱에서 원하는 목소리를 내려받은 뒤 다시 실행해 주세요."
+                        .into(),
+                );
+            }
+        }
+        RootMode::None => notices.push(crate::strings::NOTICE_INTERNAL_NO_ROOT.into()),
+    }
+
+    // Also pull the installed app's own APKs for the bundled default voice and effects.
+    let mut apk_files = Vec::new();
+    if let Ok(pm_out) = run_adb(adb, &["-s", serial, "shell", "pm", "path", KAKAONAVI_PACKAGE]) {
+        let remote_apks = parse_pm_paths(&pm_out);
+        if !remote_apks.is_empty() {
+            let apk_dir = staging_dir.join("apks");
+            std::fs::create_dir_all(&apk_dir).map_err(|e| format!("임시 폴더를 만들지 못했습니다: {e}"))?;
+            for (idx, remote) in remote_apks.iter().enumerate() {
+                let file_name = remote
+                    .rsplit('/')
+                    .next()
+                    .filter(|n| n.ends_with(".apk"))
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("split_{idx}.apk"));
+                let local = apk_dir.join(format!("{idx}_{file_name}"));
+                if run_adb(adb, &["-s", serial, "pull", remote, &local.to_string_lossy()]).is_ok() {
+                    apk_files.push(local);
+                }
+            }
+        }
+    }
+
+    if apk_files.is_empty() && extra_dlc_files.is_empty() {
+        return Err(format!(
+            "기기({serial})에서 카카오내비({KAKAONAVI_PACKAGE}) 설치 파일과 내려받은 목소리를 모두 찾지 못했습니다."
+        ));
+    }
+
+    Ok(AdbPullResult {
+        serial: serial.to_string(),
+        apk_files,
+        extra_dlc_files,
+        notices,
+        used_root: root_mode != RootMode::None,
+    })
+}
+
+fn select_device(
+    adb: &Path,
+    devices: &[DeviceInfo],
+    target_serial: Option<&str>,
+    filter: DeviceFilter,
+) -> Result<String, String> {
+    if let Some(wanted) = target_serial {
+        let dev = devices
+            .iter()
+            .find(|d| d.serial == wanted)
+            .ok_or_else(|| format!("선택한 기기({wanted})를 찾을 수 없습니다."))?;
+        if dev.state != "device" {
+            return Err(format!(
+                "선택한 기기({wanted})를 사용할 수 없습니다 (상태: {}). 휴대폰 화면에서 'USB 디버깅 허용'을 눌러 주세요.",
+                dev.state
+            ));
+        }
+        return Ok(dev.serial.clone());
+    }
+    let ready: Vec<&DeviceInfo> = devices
+        .iter()
+        .filter(|d| d.state == "device")
+        .filter(|d| match filter {
+            DeviceFilter::Any => true,
+            DeviceFilter::PhoneOnly => !is_emulator_serial(&d.serial),
+            DeviceFilter::EmulatorOnly => is_emulator_serial(&d.serial),
+        })
+        .collect();
+    if ready.is_empty() {
+        let states: Vec<String> = devices.iter().map(|d| format!("{} ({})", d.serial, d.state)).collect();
+        let kind = match filter {
+            DeviceFilter::Any => "기기가",
+            DeviceFilter::PhoneOnly => "휴대폰이",
+            DeviceFilter::EmulatorOnly => "에뮬레이터가",
+        };
+        let hint = if filter != DeviceFilter::EmulatorOnly && devices.iter().any(|d| d.state == "unauthorized") {
+            " 휴대폰 화면에서 'USB 디버깅 허용'을 눌러 주세요."
+        } else {
+            ""
+        };
+        return Err(format!("사용 가능한 {kind} 없습니다: {}.{hint}", states.join(", ")));
+    }
+    if ready.len() == 1 {
+        return Ok(ready[0].serial.clone());
+    }
+    for dev in &ready {
+        if let Ok(pm_out) = run_adb(adb, &["-s", &dev.serial, "shell", "pm", "path", KAKAONAVI_PACKAGE])
+            && !parse_pm_paths(&pm_out).is_empty()
+        {
+            return Ok(dev.serial.clone());
+        }
+    }
+    Ok(ready[0].serial.clone())
+}
+
+/// Single-quote a command or path for a remote POSIX shell (`adb shell su -c '...'`).
+pub fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn detect_existing_root(adb: &Path, serial: &str) -> RootMode {
+    if let Ok(out) = new_cmd(adb).args(["-s", serial, "shell", "id"]).output()
+        && out.status.success()
+        && String::from_utf8_lossy(&out.stdout).contains("uid=0")
+    {
+        return RootMode::Direct;
+    }
+    if let Ok(out) = new_cmd(adb).args(["-s", serial, "shell", "su", "-c", "id"]).output()
+        && out.status.success()
+        && String::from_utf8_lossy(&out.stdout).contains("uid=0")
+    {
+        return RootMode::Su;
+    }
+    RootMode::None
+}
+
+fn run_root_stdout(adb: &Path, serial: &str, mode: RootMode, cmd: &str) -> Option<String> {
+    let out = match mode {
+        RootMode::Direct => new_cmd(adb).args(["-s", serial, "shell", cmd]).output().ok()?,
+        RootMode::Su => {
+            let quoted = shell_single_quote(cmd);
+            new_cmd(adb).args(["-s", serial, "shell", "su", "-c", &quoted]).output().ok()?
+        }
+        RootMode::None => return None,
+    };
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn read_root_file(adb: &Path, serial: &str, mode: RootMode, remote_file: &str) -> Option<Vec<u8>> {
+    let cmd = format!("cat {}", shell_single_quote(remote_file));
+    let out = match mode {
+        RootMode::Direct => new_cmd(adb).args(["-s", serial, "exec-out", "cat", remote_file]).output().ok()?,
+        RootMode::Su => {
+            let quoted = shell_single_quote(&cmd);
+            new_cmd(adb).args(["-s", serial, "exec-out", "su", "-c", &quoted]).output().ok()?
+        }
+        RootMode::None => return None,
+    };
+    out.status.success().then_some(out.stdout)
+}
+
+fn run_adb(adb: &Path, args: &[&str]) -> Result<String, String> {
+    let output =
+        new_cmd(adb).args(args).output().map_err(|e| format!("adb 실행에 실패했습니다 ({}): {e}", adb.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!("adb 명령 실패 ({}): {detail}", args.join(" ")));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}

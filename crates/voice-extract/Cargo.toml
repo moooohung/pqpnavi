@@ -1,0 +1,22 @@
+[package]
+name = "pqpnavi-voice-extract"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pqpnavi-voice-extract"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+navpack = { path = "../navpack" }
+rfd = { version = "0.18.0", default-features = false }
+tempfile = "3.27.0"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(windows)'.dependencies]
+sysinfo = "0.40.5"
+winreg = "0.56.0"

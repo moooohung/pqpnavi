@@ -18,11 +18,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: GTA IV plugin
+      - name: GTA IV plugin and voice extractor
         run: |
           rustup toolchain install
           cargo test --workspace --locked
-          cargo build --release --locked -p pqpnavi
+          cargo build --release --locked -p pqpnavi -p pqpnavi-voice-extract
 
       - name: GTA 6 plugin and installer
         working-directory: gtaVI
@@ -42,9 +42,11 @@ jobs:
         run: |
           mkdir -p dist/gtaIV dist/gta6
           cp target/i686-pc-windows-msvc/release/pqpnavi.dll dist/gtaIV/PqpNavi.asi
+          cp target/i686-pc-windows-msvc/release/pqpnavi-voice-extract.exe dist/gtaIV/
           cp LICENSE README.md dist/gtaIV/
           cp gtaVI/target/x86_64-pc-windows-msvc/release/gta6_pqpnavi.dll gtaVI/target/x86_64-pc-windows-msvc/release/gta6-install.exe dist/gta6/
           cp gtaVI/title-proxy/target/x86_64-pc-windows-msvc/release/gta6_title_proxy.dll dist/gta6/
+          cp target/i686-pc-windows-msvc/release/pqpnavi-voice-extract.exe dist/gta6/
           cp LICENSE README.md gtaVI/THIRD_PARTY_NOTICES.md dist/gta6/
           (cd dist/gtaIV && 7z a "../PqpNavi-GTAIV-${GITHUB_REF_NAME}.zip" .)
           (cd dist/gta6 && 7z a "../PqpNavi-GTA6-${GITHUB_REF_NAME}.zip" .)
