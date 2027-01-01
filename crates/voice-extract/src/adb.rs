@@ -929,23 +929,6 @@ pub fn is_kakaonavi_installed(adb: &Path, serial: &str) -> bool {
         .is_ok_and(|out| !parse_pm_paths(&out).is_empty())
 }
 
-/// Open KakaoNavi on `serial`.
-pub fn launch_kakaonavi(adb: &Path, serial: &str) -> bool {
-    new_cmd(adb)
-        .args(["-s", serial, "shell", "monkey", "-p", KAKAONAVI_PACKAGE, "-c", "android.intent.category.LAUNCHER", "1"])
-        .output()
-        .is_ok_and(|out| out.status.success())
-}
-
-/// Open KakaoNavi's Play Store page on `serial`.
-pub fn open_kakaonavi_store(adb: &Path, serial: &str) -> bool {
-    let url = format!("market://details?id={KAKAONAVI_PACKAGE}");
-    new_cmd(adb)
-        .args(["-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", &url])
-        .output()
-        .is_ok_and(|out| out.status.success())
-}
-
 /// Whether at least one downloaded voice is visible: in the external app folder, or with root in internal storage.
 pub fn has_downloaded_dlc_files(adb: &Path, serial: &str, mode: RootMode) -> bool {
     let has_voice = |listing: &str| {

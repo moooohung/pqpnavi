@@ -104,6 +104,7 @@ impl Fake {
         AutoOptions {
             adb_override: Some(self.adb()),
             explicit_output: Some(self.output()),
+            log_dir: self.dir.path().join("logs"),
             install_roots: Some(vec![self.dir.path().to_path_buf()]),
             download_wait: Duration::from_secs(20),
             boot_wait: Duration::from_secs(20),
@@ -207,6 +208,48 @@ fn one_run_reads_voices_names_and_effects_and_switches_root_off_again() {
     let log = fake.get("log");
     assert!(log.contains("ksu on") && log.contains("ksu off"), "{log}");
     assert!(!log.contains("mumu"), "{log}");
+}
+
+#[test]
+fn a_side_rail_in_landscape_is_not_taken_for_content() {
+    let fake = Fake::new();
+    fake.set("rail", "true");
+    let summary = fake.run(&mut Ui::answering(true)).unwrap();
+
+    assert_eq!(summary.written, 2);
+    assert_eq!(fake.get("ksu"), "off");
+    assert!(!fake.dir.path().join("logs").exists());
+}
+
+#[test]
+fn a_lost_first_kernelsu_start_is_retried() {
+    let fake = Fake::new();
+    fake.set("rail", "true");
+    fake.set("drop_first_ksu_start", "true");
+    let summary = fake.run(&mut Ui::answering(true)).unwrap();
+
+    assert_eq!(summary.written, 2);
+    assert_eq!(fake.get("ksu"), "off");
+    let log = fake.get("log");
+    assert!(log.contains("open-kernelsu-dropped"), "{log}");
+    assert!(log.contains("open-kernelsu\n"), "{log}");
+}
+
+#[test]
+fn a_failed_screen_walk_leaves_what_the_screen_showed() {
+    let fake = Fake::new();
+    fake.set("rail", "true");
+    fake.set("no_field", "true");
+    let err = fake.run(&mut Ui::answering(true)).unwrap_err();
+
+    assert!(err.message.starts_with(strings::KERNELSU_SWITCH_NOT_FOUND), "{}", err.message);
+    let logs: Vec<PathBuf> =
+        std::fs::read_dir(fake.dir.path().join("logs")).unwrap().map(|e| e.unwrap().path()).collect();
+    let trace = logs.iter().find(|p| p.extension().is_some_and(|e| e == "txt")).unwrap();
+    assert!(err.message.contains(&trace.display().to_string()), "{}", err.message);
+    let trace = std::fs::read_to_string(trace).unwrap();
+    assert!(trace.contains("TabBarOnly") && trace.contains("슈퍼유저"), "{trace}");
+    assert!(logs.iter().any(|p| p.extension().is_some_and(|e| e == "png")), "{logs:?}");
 }
 
 #[test]
@@ -360,6 +403,44 @@ fn a_missing_kakaonavi_opens_its_store_page() {
 }
 
 #[test]
+fn a_lost_store_start_is_made_again() {
+    let fake = Fake::new();
+    fake.set("navi", "false");
+    fake.set("drop_first_store_start", "true");
+    let error = fake.run(&mut Ui::answering(true)).unwrap_err();
+
+    assert_eq!(error.message, strings::AUTO_KAKAONAVI_MISSING);
+    let log = fake.get("log");
+    assert!(log.contains("open-url-dropped") && log.contains("open-url market://"), "{log}");
+}
+
+#[test]
+fn a_lost_kakaonavi_start_is_made_again() {
+    let fake = Fake::new();
+    for (id, _) in VOICES {
+        std::fs::remove_file(fake.dir.path().join("state").join(DLC_DIR).join(format!("{id}.dlc"))).unwrap();
+    }
+    fake.set("drop_first_navi_start", "true");
+    // Nobody downloads a voice, so the wait runs out.
+    let mut options = fake.options();
+    options.download_wait = Duration::from_secs(3);
+    let mut ui = Ui::answering(true);
+    let cancel = ui.cancel.clone();
+    let _ = run_auto(&options, cancel.as_ref(), &mut ui);
+
+    let log = fake.get("log");
+    assert!(log.contains("launch-navi-dropped"), "{log}");
+    assert_eq!(log.matches("launch-navi\n").count(), 1, "{log}");
+    let trace = std::fs::read_dir(fake.dir.path().join("logs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "txt"))
+        .unwrap();
+    let trace = std::fs::read_to_string(trace).unwrap();
+    assert!(trace.contains("start #1") && trace.contains("start #2") && !trace.contains("start #3"), "{trace}");
+}
+
+#[test]
 fn finds_mod_folders_only_where_the_mod_is_installed() {
     let tmp = tempdir().unwrap();
     let touch = |path: &str| {
@@ -467,4 +548,46 @@ fn restore_waits_for_a_stale_ui_dump_without_tapping_twice() {
     let log = fake.get("log");
     assert_eq!(log.matches("ksu off").count(), 1, "{log}");
     assert_eq!(log.matches("ksu on").count(), 1, "{log}");
+}
+
+#[test]
+fn cold_start_retries_mainnx_connect_503_on_launch() {
+    let fake = Fake::new();
+    fake.set("started", "false");
+    fake.set("mumu_503", "launch");
+    let summary = fake.run(&mut Ui::answering(true)).unwrap();
+
+    assert_eq!(summary.written, 2);
+    let log = fake.get("log");
+    let first = log.find("mumu launch -503").unwrap_or_else(|| panic!("missing -503:\n{log}"));
+    let second = log.find("mumu launch\n").unwrap_or_else(|| panic!("missing retry launch:\n{log}"));
+    assert!(first < second, "{log}");
+}
+
+#[test]
+fn restart_retries_mainnx_connect_503_when_enabling_mumu_root() {
+    let fake = Fake::new();
+    fake.set("mumu_root", "false");
+    fake.set("mumu_503", "restart");
+    let summary = fake.run(&mut Ui::answering(true)).unwrap();
+
+    assert_eq!(summary.written, 2);
+    assert_eq!(fake.get("mumu_root"), "false");
+    let log = fake.get("log");
+    let first = log.find("mumu restart -503").unwrap_or_else(|| panic!("missing restart -503:\n{log}"));
+    let second = log.find("mumu restart\n").unwrap_or_else(|| panic!("missing retry restart:\n{log}"));
+    assert!(first < second, "{log}");
+}
+
+#[test]
+fn mumu_control_other_error_stops_immediately_with_errcode_and_errmsg() {
+    let fake = Fake::new();
+    fake.set("started", "false");
+    fake.set("mumu_err", "launch");
+    let err = fake.run(&mut Ui::answering(true)).unwrap_err();
+
+    assert!(err.message.contains("-500"), "{}", err.message);
+    assert!(err.message.contains("boom"), "{}", err.message);
+    let log = fake.get("log");
+    assert_eq!(log.matches("mumu launch err").count(), 1, "{log}");
 }

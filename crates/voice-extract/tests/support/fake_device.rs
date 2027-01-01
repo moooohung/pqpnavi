@@ -231,27 +231,52 @@ fn command(dev: &Device, serial: &str, words: &[String], root: bool) -> Out {
             if installed { ok(format!("package:/data/app/{package}/base.apk\n")) } else { fail("", 1) }
         }
         ["getprop", "sys.boot_completed"] => ok("1\n"),
-        ["monkey", ..] => {
+        ["monkey", "-p", package, ..] => {
+            if dev.get("drop_first_navi_start") == "true" {
+                dev.set("drop_first_navi_start", "false");
+                dev.log("launch-navi-dropped");
+                return ok("");
+            }
             dev.log("launch-navi");
+            dev.set("front", &format!("{package}/.SplashActivity"));
             ok("")
+        }
+        ["dumpsys", "activity", "activities"] => {
+            let front = match dev.get("front") {
+                front if front.is_empty() => "com.android.launcher3/.Launcher".to_string(),
+                front => front,
+            };
+            ok(format!("Display #0\n    topResumedActivity=ActivityRecord{{1 u0 {front} t1}}\n"))
         }
         ["am", "force-stop", KSU] => {
             dev.set("screen", "closed");
             ok("")
         }
         ["am", "start", "-n", activity] if activity.starts_with(KSU) => {
+            if dev.get("drop_first_ksu_start") == "true" {
+                dev.set("drop_first_ksu_start", "false");
+                dev.log("open-kernelsu-dropped");
+                return ok("Starting: Intent { cmp=me.weishu.kernelsu/.ui.MainActivity }\n");
+            }
             dev.log("open-kernelsu");
             dev.set("screen", "home");
-            ok("")
+            ok("Starting: Intent { cmp=me.weishu.kernelsu/.ui.MainActivity }\n")
         }
-        ["am", "start", "-a", _, "-d", url] => {
-            dev.log(&format!("open-url {url}"));
-            ok("")
+        ["am", "start", "-W", "-a", _, "-d", url] => {
+            if dev.get("drop_first_store_start") == "true" {
+                dev.set("drop_first_store_start", "false");
+                dev.log("open-url-dropped");
+            } else {
+                dev.log(&format!("open-url {url}"));
+                dev.set("front", "com.android.vending/.Store");
+            }
+            ok("Status: ok\nActivity: com.android.vending/.Store\n")
         }
         ["rm", "-f", path] => {
             let _ = std::fs::remove_file(dev.file(path));
             ok("")
         }
+        ["screencap", ..] => ok(b"\x89PNG fake".to_vec()),
         ["uiautomator", "dump", flags @ .., path] => {
             let xml = screen_xml(dev, flags.contains(&"--windows"));
             let file = dev.file(path);
@@ -277,18 +302,24 @@ fn node(package: &str, class: &str, text: &str, checkable: Option<bool>, bounds:
     )
 }
 
+/// The tabs of a landscape screen sit in a side rail, measured on MuMu at 1280x720.
+const RAIL: [(i32, i32, i32, i32); 4] = [(39, 228, 51, 247), (21, 322, 69, 341), (33, 416, 57, 435), (33, 510, 57, 529)];
+const BAR: [(i32, i32, i32, i32); 4] =
+    [(0, 1180, 180, 1200), (180, 1180, 360, 1200), (360, 1180, 540, 1200), (540, 1180, 720, 1200)];
+
 fn screen_xml(dev: &Device, windows: bool) -> String {
+    let rail = dev.get("rail") == "true";
     let text = |label: &str, bounds| node(KSU, "android.widget.TextView", label, None, bounds);
-    let tabs = [
-        text("홈", (0, 1180, 180, 1200)),
-        text("슈퍼유저", (180, 1180, 360, 1200)),
-        text("모듈", (360, 1180, 540, 1200)),
-        text("설정", (540, 1180, 720, 1200)),
-    ]
-    .concat();
+    let tabs = ["홈", "슈퍼유저", "모듈", "설정"]
+        .into_iter()
+        .zip(if rail { RAIL } else { BAR })
+        .map(|(label, bounds)| text(label, bounds))
+        .collect::<String>();
     let search = |value: &str| node(KSU, "android.widget.EditText", value, None, (14, 19, 649, 73));
     let screen = dev.get("screen");
     let body = match screen.as_str() {
+        // The rail's home page shows nothing but the tabs while it loads.
+        "home" if rail => tabs,
         "home" => text("작동 중", (20, 100, 200, 140)) + &tabs,
         "list" => tabs,
         "search" => search(""),
@@ -311,7 +342,8 @@ fn screen_xml(dev: &Device, windows: bool) -> String {
     } else {
         (KSU, body)
     };
-    let tree = node(package, "android.widget.FrameLayout", "", None, (0, 0, 720, 1280)) + &root;
+    let (width, height) = if rail { (1280, 720) } else { (720, 1280) };
+    let tree = node(package, "android.widget.FrameLayout", "", None, (0, 0, width, height)) + &root;
     if windows {
         format!("<?xml version='1.0' ?><displays><display id=\"5\"><window>{tree}</window></display></displays>")
     } else {
@@ -330,9 +362,14 @@ fn input(dev: &Device, args: &[&str]) {
         let (x, y): (i32, i32) = (x.parse().unwrap(), y.parse().unwrap());
         x >= x1 && x <= x2 && y >= y1 && y <= y2
     };
+    let rail = dev.get("rail") == "true";
+    let tab = if rail { RAIL[1] } else { BAR[1] };
+    let field = if rail { (105, 130, 1266, 181) } else { (14, 150, 649, 180) };
     let next = match (screen.as_str(), args) {
-        ("home", ["tap", x, y]) if inside(x, y, (180, 1180, 360, 1200)) => Some("list"),
-        ("list", ["tap", x, y]) if inside(x, y, (14, 150, 649, 180)) => Some("search"),
+        ("home", ["tap", x, y]) if inside(x, y, tab) => Some("list"),
+        // A list whose search field never opens swallows every tap.
+        ("list", ["tap", ..]) if dev.get("no_field") == "true" => Some("list"),
+        ("list", ["tap", x, y]) if inside(x, y, field) => Some("search"),
         ("search", ["text", "shell"]) if dev.get("scramble") == "true" => {
             dev.set("scramble", "false");
             Some("scrambled")
@@ -431,6 +468,17 @@ fn mumu(dev: &Device, args: &[String]) -> i32 {
             dev.set("mumu_root", value);
         }
         ["control", "-v", "0", action @ ("launch" | "restart")] => {
+            if dev.get("mumu_503") == *action {
+                dev.set("mumu_503", "");
+                dev.log(&format!("mumu {action} -503"));
+                println!("{{\"errcode\": -503, \"errmsg\": \"mainnx connect failed\"}}");
+                return -503;
+            }
+            if dev.get("mumu_err") == *action {
+                dev.log(&format!("mumu {action} err"));
+                println!("{{\"errcode\": -500, \"errmsg\": \"boom\"}}");
+                return -500;
+            }
             dev.log(&format!("mumu {action}"));
             dev.set("started", "true");
             dev.reboot();
