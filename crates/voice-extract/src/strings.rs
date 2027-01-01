@@ -156,6 +156,10 @@ pub fn confirm_start_mumu(name: &str) -> String {
     format!("켜진 에뮬레이터가 없습니다. {name}을(를) 켤까요?")
 }
 
+pub fn auto_prompt_target(name: &str) -> String {
+    format!("설정을 바꿀 에뮬레이터: {name}")
+}
+
 pub fn internal_pulled(count: usize) -> String {
     format!("앱에서 받은 목소리 {count}개")
 }

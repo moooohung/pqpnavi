@@ -882,20 +882,27 @@ fn run_root_stdout(adb: &Path, serial: &str, mode: RootMode, cmd: &str) -> Optio
 }
 
 fn remote_file_size(adb: &Path, serial: &str, mode: RootMode, remote_file: &str) -> Option<u64> {
+    if !is_safe_remote_path(remote_file) {
+        return None;
+    }
     let cmd = format!("wc -c < {}", shell_single_quote(remote_file));
     let out = run_root_stdout(adb, serial, mode, &cmd)?;
     out.split_whitespace().next()?.parse::<u64>().ok()
 }
 
+fn is_safe_remote_path(path: &str) -> bool {
+    !path.is_empty() && path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-'))
+}
+
 fn read_root_file(adb: &Path, serial: &str, mode: RootMode, remote_file: &str) -> Option<Vec<u8>> {
+    if !is_safe_remote_path(remote_file) {
+        return None;
+    }
     let out = match mode {
         RootMode::Direct => new_cmd(adb).args(["-s", serial, "exec-out", "cat", remote_file]).output().ok()?,
         RootMode::Su => {
             // Must be passed as one argument without inner quotes around the path;
             // otherwise adb/su wraps it again and returns shell error text on stdout.
-            if remote_file.contains(['\'', ' ', '\n', '\r']) {
-                return None;
-            }
             let su_cmd = format!("su -c 'cat {remote_file}'");
             new_cmd(adb).args(["-s", serial, "exec-out", &su_cmd]).output().ok()?
         }

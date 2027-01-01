@@ -413,19 +413,39 @@ pub fn set_kernelsu_shell_permission(
     enable: bool,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    let mut tapped = false;
+    set_kernelsu_shell_permission_tracked(adb, serial, enable, cancel, &mut tapped)
+}
+
+/// Same as [`set_kernelsu_shell_permission`], setting `tapped` to `true` before tapping the switch
+/// to change its state.
+pub fn set_kernelsu_shell_permission_tracked(
+    adb: &Path,
+    serial: &str,
+    enable: bool,
+    cancel: &AtomicBool,
+    tapped: &mut bool,
+) -> Result<(), String> {
     // A fresh start always shows the home tab.
     adb_shell(adb, serial, &["am", "force-stop", KERNELSU_PACKAGE]);
     adb_shell(adb, serial, &["am", "start", "-n", KERNELSU_ACTIVITY]);
-    let result = drive_kernelsu(adb, serial, enable, cancel);
+    let result = drive_kernelsu(adb, serial, enable, cancel, tapped);
     adb_shell(adb, serial, &["am", "force-stop", KERNELSU_PACKAGE]);
     result
 }
 
-fn drive_kernelsu(adb: &Path, serial: &str, enable: bool, cancel: &AtomicBool) -> Result<(), String> {
+fn drive_kernelsu(
+    adb: &Path,
+    serial: &str,
+    enable: bool,
+    cancel: &AtomicBool,
+    tapped: &mut bool,
+) -> Result<(), String> {
     let mut opened_tab = false;
     let mut typed = false;
     let mut guesses = 0;
     let mut ksu_display = None;
+    let mut off_waits = 0u8;
     for _ in 0..KERNELSU_STEPS {
         if cancel.load(Ordering::Relaxed) {
             return Err(strings::AUTO_CANCELLED.into());
@@ -447,7 +467,18 @@ fn drive_kernelsu(adb: &Path, serial: &str, enable: bool, cancel: &AtomicBool) -
         match kernelsu_step(&display.nodes) {
             KernelSuStep::ShellSwitch { x, y, checked } => {
                 if checked != enable {
+                    if !enable && *tapped {
+                        if off_waits < 5 {
+                            off_waits += 1;
+                            continue;
+                        }
+                        return Err(strings::KERNELSU_SWITCH_NOT_APPLIED.into());
+                    }
+                    *tapped = true;
                     tap(adb, serial, id, x, y)?;
+                    if !enable {
+                        continue;
+                    }
                 }
                 return wait_su_state(adb, serial, enable);
             }
@@ -586,9 +617,9 @@ impl RootElevationGuard {
     /// Restore every setting this guard changed; a second call does nothing.
     pub fn restore(&mut self) -> RestoreReport {
         let mut report = RestoreReport::default();
-        if std::mem::take(&mut self.enabled_kernelsu_shell) && su_state(&self.adb, &self.serial) != Some(false) {
+        if std::mem::take(&mut self.enabled_kernelsu_shell) {
             let off = set_kernelsu_shell_permission(&self.adb, &self.serial, false, &AtomicBool::new(false));
-            if off.is_err() && su_state(&self.adb, &self.serial) != Some(false) {
+            if off.is_err() {
                 report.failures.push(strings::RESTORE_KERNELSU_FAILED.into());
             }
         }

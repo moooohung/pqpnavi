@@ -111,32 +111,58 @@ fn not_found(name: &str) -> Out {
     fail(format!("/system/bin/sh: {name}: inaccessible or not found\n"), 127)
 }
 
-fn sh(dev: &Device, line: &str, root: bool) -> Out {
+fn sh(dev: &Device, serial: &str, line: &str, root: bool) -> Out {
+    if line.contains(";id;") {
+        dev.log("injected");
+    }
     let words = tokenize(line);
     if let Some(or) = words.iter().position(|w| !w.quoted && w.text == "||") {
         let join = |words: &[Word]| -> Vec<String> {
             words.iter().filter(|w| w.quoted || !w.text.starts_with("2>")).map(|w| w.text.clone()).collect()
         };
-        let first = command(dev, &join(&words[..or]), root);
-        return if first.code == 0 { first } else { command(dev, &join(&words[or + 1..]), root) };
+        let first = command(dev, serial, &join(&words[..or]), root);
+        return if first.code == 0 { first } else { command(dev, serial, &join(&words[or + 1..]), root) };
     }
-    command(dev, &words.into_iter().map(|w| w.text).collect::<Vec<_>>(), root)
+    command(dev, serial, &words.into_iter().map(|w| w.text).collect::<Vec<_>>(), root)
 }
 
-fn command(dev: &Device, words: &[String], root: bool) -> Out {
+fn serial_su_available(dev: &Device, serial: &str) -> bool {
+    if serial == "PHONE1234" {
+        return dev.get("phone") == "rooted";
+    }
+    if serial == "127.0.0.1:47002" {
+        return dev.get("second_emu") == "rooted";
+    }
+    dev.su_available()
+}
+
+fn command(dev: &Device, serial: &str, words: &[String], root: bool) -> Out {
     let args: Vec<&str> = words.iter().map(String::as_str).collect();
     let private = |path: &str| path.starts_with("/data/user/") || path.starts_with("/data/data/");
+    let is_phone = serial == "PHONE1234";
     match args.as_slice() {
         ["su", "-c", rest @ ..] => {
-            if dev.su_available() {
-                sh(dev, &rest.join(" "), true)
+            let su_ok = if !is_phone && serial != "127.0.0.1:47002" && dev.get("su_lies_off") == "true" {
+                false
+            } else {
+                serial_su_available(dev, serial)
+            };
+            if su_ok {
+                sh(dev, serial, &rest.join(" "), true)
             } else {
                 not_found("su")
             }
         }
         ["id"] => ok(if root { "uid=0(root) gid=0(root)\n" } else { "uid=2000(shell) gid=2000(shell)\n" }),
         ["true"] => ok(""),
-        ["cat", "/proc/sys/kernel/random/boot_id"] => ok(format!("boot-{}\n", dev.get("boot"))),
+        ["cat", "/proc/sys/kernel/random/boot_id"] => {
+            let tag = match serial {
+                "PHONE1234" => "phone-",
+                "127.0.0.1:47002" => "second-",
+                _ => "",
+            };
+            ok(format!("boot-{tag}{}\n", dev.get("boot")))
+        }
         ["cat", path] => {
             if private(path) && !root {
                 return fail(format!("cat: {path}: Permission denied\n"), 1);
@@ -151,16 +177,27 @@ fn command(dev: &Device, words: &[String], root: bool) -> Out {
                 Err(_) => fail(format!("cat: {path}: No such file or directory\n"), 1),
             }
         }
-        ["wc", "-c", "<", path] => match std::fs::metadata(dev.file(path)) {
-            Ok(meta) if root || !private(path) => ok(format!("{}\n", meta.len())),
-            _ => fail(format!("/system/bin/sh: can't open {path}\n"), 1),
-        },
+        ["wc", "-c", "<", path] => {
+            if path.ends_with("a;id;.dlc") && (root || !private(path)) {
+                return ok("10\n");
+            }
+            match std::fs::metadata(dev.file(path)) {
+                Ok(meta) if root || !private(path) => ok(format!("{}\n", meta.len())),
+                _ => fail(format!("/system/bin/sh: can't open {path}\n"), 1),
+            }
+        }
         ["ls", "-1", dir] => {
             let readable = root || !private(dir);
             match std::fs::read_dir(dev.file(dir)) {
                 Ok(entries) if readable => {
                     let mut names: Vec<String> =
                         entries.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+                    if dir.ends_with("DlContent") {
+                        let extra = dev.get("extra_ls");
+                        if !extra.is_empty() {
+                            names.push(extra);
+                        }
+                    }
                     names.sort();
                     ok(names.iter().map(|n| format!("{n}\n")).collect::<String>())
                 }
@@ -185,8 +222,12 @@ fn command(dev: &Device, words: &[String], root: bool) -> Out {
             if hits.is_empty() { fail("", 1) } else { ok(hits) }
         }
         ["pm", "path", package] => {
-            let installed = (*package == KSU && dev.get("kernelsu") != "false")
-                || (*package == NAVI && dev.get("navi") != "false");
+            let installed = if is_phone {
+                *package == NAVI && dev.get("navi") != "false"
+            } else {
+                (*package == KSU && dev.get("kernelsu") != "false")
+                    || (*package == NAVI && dev.get("navi") != "false")
+            };
             if installed { ok(format!("package:/data/app/{package}/base.apk\n")) } else { fail("", 1) }
         }
         ["getprop", "sys.boot_completed"] => ok("1\n"),
@@ -254,9 +295,14 @@ fn screen_xml(dev: &Device, windows: bool) -> String {
         "results" => search("shell") + &text("com.android.shell", (90, 127, 193, 143)),
         "scrambled" => search("llshe"),
         "profile" => {
+            let mut checked = dev.get("ksu") == "on";
+            if !checked && dev.get("stale_off_dump") == "true" {
+                dev.set("stale_off_dump", "false");
+                checked = true;
+            }
             text("com.android.shell", (20, 60, 300, 90))
                 + &text("슈퍼유저", (20, 250, 200, 280))
-                + &node(KSU, "android.view.View", "", Some(dev.get("ksu") == "on"), (633, 239, 688, 293))
+                + &node(KSU, "android.view.View", "", Some(checked), (633, 239, 688, 293))
         }
         _ => String::new(),
     };
@@ -299,6 +345,10 @@ fn input(dev: &Device, args: &[&str]) {
                 if dev.get("ksu_stuck") != "true" {
                     dev.set("ksu", "off");
                     dev.log("ksu off");
+                    if dev.get("stale_off_after_tap") == "true" {
+                        dev.set("stale_off_after_tap", "false");
+                        dev.set("stale_off_dump", "true");
+                    }
                 }
             } else {
                 dev.set("ksu", "on");
@@ -321,20 +371,31 @@ fn escape(arg: &str) -> String {
 
 fn adb(dev: &Device, args: &[String]) -> i32 {
     let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut serial = "127.0.0.1:47001";
     if args.first() == Some(&"-s") {
+        serial = args[1];
         args.drain(..2);
     }
     let out = match args.as_slice() {
         ["devices"] => {
-            let line = if dev.get("started") == "true" { format!("127.0.0.1:{PORT}\tdevice\n") } else { String::new() };
-            ok(format!("List of devices attached\n{line}"))
+            let mut lines = String::from("List of devices attached\n");
+            if !dev.get("phone").is_empty() {
+                lines += "PHONE1234\tdevice\n";
+            }
+            if dev.get("started") == "true" {
+                lines += &format!("127.0.0.1:{PORT}\tdevice\n");
+            }
+            if matches!(dev.get("second_emu").as_str(), "unrooted" | "rooted") {
+                lines += "127.0.0.1:47002\tdevice\n";
+            }
+            ok(lines)
         }
         ["connect" | "disconnect", ..] | ["start-server"] | ["kill-server"] => ok(""),
-        ["shell", rest @ ..] => sh(dev, &rest.join(" "), false),
+        ["shell", rest @ ..] => sh(dev, serial, &rest.join(" "), false),
         ["exec-out", first, rest @ ..] => {
             let line = rest.iter().fold(first.to_string(), |line, arg| format!("{line} {}", escape(arg)));
             // exec-out mixes both streams and reports success whatever the command did.
-            let mut out = sh(dev, &line, false);
+            let mut out = sh(dev, serial, &line, false);
             out.stdout.extend_from_slice(out.stderr.as_bytes());
             ok(out.stdout)
         }
@@ -355,9 +416,14 @@ fn mumu(dev: &Device, args: &[String]) -> i32 {
         ["info", "-v", "all"] => {
             let started = dev.get("started") == "true";
             let port = if started { format!("\"adb_port\":{PORT},") } else { String::new() };
-            println!("{{\"0\":{{\"index\":\"0\",\"name\":\"Fake MuMu\",{port}\"is_android_started\":{started}}}}}");
+            let second = if matches!(dev.get("second_emu").as_str(), "unrooted" | "rooted") {
+                ",\"1\":{\"index\":\"1\",\"name\":\"Second MuMu\",\"adb_port\":47002,\"is_android_started\":true}"
+            } else {
+                ""
+            };
+            println!("{{\"0\":{{\"index\":\"0\",\"name\":\"Fake MuMu\",{port}\"is_android_started\":{started}}}{second}}}");
         }
-        ["setting", "-v", "0", "-k", "root_permission"] => {
+        ["setting", "-v", "0" | "1", "-k", "root_permission"] => {
             println!("{{\"root_permission\":\"{}\"}}", dev.get("mumu_root"));
         }
         ["setting", "-v", "0", "-k", "root_permission", "-val", value] => {

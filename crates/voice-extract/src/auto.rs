@@ -16,7 +16,7 @@ use crate::adb::{
 use crate::archive::{ExtractedBundle, collect_from_paths};
 use crate::mumu::{
     RootElevationGuard, find_mumu_instance_for_serial, find_mumu_manager, mumu_control, mumu_get_root_permission,
-    mumu_list_instances, mumu_set_root_permission, set_kernelsu_shell_permission,
+    mumu_list_instances, mumu_set_root_permission, set_kernelsu_shell_permission_tracked,
 };
 use crate::output::detect_all_mod_dirs;
 use crate::{strings, write_selected};
@@ -138,6 +138,7 @@ pub fn run_auto(opts: &AutoOptions, cancel: &AtomicBool, cb: &mut dyn AutoCallba
         mumu,
         connect_addrs,
         root: None,
+        prompt_target_name: None,
         notices: Vec::new(),
         restore_failed: Vec::new(),
     };
@@ -161,6 +162,7 @@ struct Run<'a> {
     mumu: Option<PathBuf>,
     connect_addrs: Vec<String>,
     root: Option<RootElevationGuard>,
+    prompt_target_name: Option<String>,
     notices: Vec<String>,
     restore_failed: Vec<String>,
 }
@@ -202,16 +204,39 @@ impl Run<'_> {
         self.write(&bundle).map(|summary| AutoSummary { incomplete, ..summary })
     }
 
-    /// An emulator with KakaoNavi, else a phone with it, else an emulator started for it.
+    /// An emulator with KakaoNavi, else a rooted phone with it (or any phone when no MuMu is
+    /// installed), else an emulator started for it.
     fn find_device(&mut self) -> Result<String, Stop> {
         let devices = probe_devices(self.adb, &self.connect_addrs)?;
-        let mut ready: Vec<&str> = devices.iter().filter(|d| d.state == "device").map(|d| d.serial.as_str()).collect();
-        ready.sort_by_key(|serial| !is_emulator_serial(serial));
-        if let Some(serial) = ready.iter().find(|serial| is_kakaonavi_installed(self.adb, serial)) {
-            return Ok((*serial).to_string());
+        let ready: Vec<&str> = devices.iter().filter(|d| d.state == "device").map(|d| d.serial.as_str()).collect();
+        let emulators: Vec<&str> = ready.iter().copied().filter(|s| is_emulator_serial(s)).collect();
+        let phones: Vec<&str> = ready.iter().copied().filter(|s| !is_emulator_serial(s)).collect();
+
+        let navi_emulators: Vec<&str> =
+            emulators.iter().copied().filter(|s| is_kakaonavi_installed(self.adb, s)).collect();
+        if !navi_emulators.is_empty() {
+            if let Some(rooted) = navi_emulators.iter().find(|s| detect_existing_root(self.adb, s) != RootMode::None) {
+                return Ok((*rooted).to_string());
+            }
+            let chosen = navi_emulators[0].to_string();
+            if navi_emulators.len() > 1 {
+                self.prompt_target_name = Some(self.emulator_label(&chosen));
+            }
+            return Ok(chosen);
         }
+
+        let navi_phones: Vec<&str> = phones.iter().copied().filter(|s| is_kakaonavi_installed(self.adb, s)).collect();
+        if !navi_phones.is_empty() {
+            if let Some(rooted) = navi_phones.iter().find(|s| detect_existing_root(self.adb, s) != RootMode::None) {
+                return Ok((*rooted).to_string());
+            }
+            if !self.has_mumu_instance() {
+                return Ok(navi_phones[0].to_string());
+            }
+        }
+
         self.check_cancel()?;
-        let emulator = match ready.iter().find(|serial| is_emulator_serial(serial)) {
+        let emulator = match emulators.first() {
             Some(serial) => (*serial).to_string(),
             None => self.start_mumu(&devices)?,
         };
@@ -220,6 +245,22 @@ impl Run<'_> {
         }
         open_kakaonavi_store(self.adb, &emulator);
         Err(failed(strings::AUTO_KAKAONAVI_MISSING))
+    }
+
+    fn has_mumu_instance(&self) -> bool {
+        self.mumu.as_deref().and_then(|mgr| mumu_list_instances(mgr).ok()).is_some_and(|list| !list.is_empty())
+    }
+
+    fn emulator_label(&self, serial: &str) -> String {
+        if let Some(mgr) = self.mumu.as_deref()
+            && let Ok(instances) = mumu_list_instances(mgr)
+            && let Some(index) = find_mumu_instance_for_serial(&instances, serial)
+            && let Some(inst) = instances.into_iter().find(|i| i.index == index)
+            && !inst.name.trim().is_empty()
+        {
+            return inst.name;
+        }
+        serial.to_string()
     }
 
     fn start_mumu(&mut self, devices: &[DeviceInfo]) -> Result<String, Stop> {
@@ -290,14 +331,18 @@ impl Run<'_> {
             let index = find_mumu_instance_for_serial(&mumu_list_instances(&mgr).ok()?, serial)?;
             (mumu_get_root_permission(&mgr, index) == Ok(false)).then_some((mgr, index))
         });
-        let question = match (&mumu_off, kernelsu) {
+        let base_question = match (&mumu_off, kernelsu) {
             (Some(_), true) => strings::AUTO_PROMPT_MUMU_AND_KERNELSU,
             (Some(_), false) => strings::AUTO_PROMPT_MUMU_ONLY,
             (None, true) => strings::AUTO_PROMPT_KERNELSU,
             // An unknown root manager or emulator: the copy itself says what the user can do.
             (None, false) => return Ok(mode),
         };
-        if !self.cb.confirm_enable_root(question) {
+        let question = match &self.prompt_target_name {
+            Some(name) => format!("{base_question}\n{}", strings::auto_prompt_target(name)),
+            None => base_question.to_string(),
+        };
+        if !self.cb.confirm_enable_root(&question) {
             return Err(Stop::Cancelled);
         }
         self.check_cancel()?;
@@ -316,10 +361,12 @@ impl Run<'_> {
         }
         if mode == RootMode::None && kernelsu {
             self.cb.on_status(strings::AUTO_ENABLING_ROOT);
-            if let Some(guard) = self.root.as_mut() {
+            let mut tapped = false;
+            let res = set_kernelsu_shell_permission_tracked(self.adb, serial, true, self.cancel, &mut tapped);
+            if tapped && let Some(guard) = self.root.as_mut() {
                 guard.enabled_kernelsu_shell = true;
             }
-            set_kernelsu_shell_permission(self.adb, serial, true, self.cancel)?;
+            res?;
             mode = detect_existing_root(self.adb, serial);
         }
         if mode == RootMode::None {

@@ -383,3 +383,88 @@ fn finds_mod_folders_only_where_the_mod_is_installed() {
     let vdf = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Steam\"\n\t}\n}\n";
     assert_eq!(parse_steam_library_paths(vdf), [PathBuf::from(r"C:\Steam")]);
 }
+
+#[test]
+fn a_shell_unsafe_voice_filename_is_refused_and_counted_as_failed() {
+    let fake = Fake::new();
+    fake.set("extra_ls", "a;id;.dlc");
+    let summary = fake.run(&mut Ui::answering(true)).unwrap();
+
+    assert!(summary.incomplete);
+    assert_eq!(summary.written, 2);
+    assert!(summary.notices.contains(&strings::internal_failed(1)), "{:?}", summary.notices);
+    assert!(!fake.get("log").contains("injected"), "{}", fake.get("log"));
+}
+
+#[test]
+fn unrooted_phone_offers_stopped_mumu_while_rooted_phone_is_used_directly() {
+    let fake = Fake::new();
+    fake.set("started", "false");
+    fake.set("phone", "unrooted");
+    let mut ui = Ui::answering(true);
+    let summary = fake.run(&mut ui).unwrap();
+    assert_eq!(ui.questions, [strings::confirm_start_mumu("Fake MuMu"), strings::AUTO_PROMPT_KERNELSU.to_string()]);
+    assert_eq!(summary.written, 2);
+    assert!(fake.get("log").contains("mumu launch"));
+
+    let rooted = Fake::new();
+    rooted.set("started", "false");
+    rooted.set("phone", "rooted");
+    let mut ui = Ui::answering(false);
+    let summary = rooted.run(&mut ui).unwrap();
+    assert!(ui.questions.is_empty(), "{:?}", ui.questions);
+    assert_eq!(summary.written, 2);
+    assert!(!rooted.get("log").contains("mumu"));
+}
+
+#[test]
+fn multiple_emulators_prefer_rooted_else_name_the_emulator_in_the_prompt() {
+    let fake = Fake::new();
+    fake.set("second_emu", "rooted");
+    let mut ui = Ui::answering(false);
+    let summary = fake.run(&mut ui).unwrap();
+    assert!(ui.questions.is_empty(), "{:?}", ui.questions);
+    assert_eq!(summary.written, 2);
+
+    let unrooted = Fake::new();
+    unrooted.set("second_emu", "unrooted");
+    let mut ui = Ui::answering(true);
+    let summary = unrooted.run(&mut ui).unwrap();
+    let expected = format!("{}\n{}", strings::AUTO_PROMPT_KERNELSU, strings::auto_prompt_target("Fake MuMu"));
+    assert_eq!(ui.questions, [expected]);
+    assert_eq!(summary.written, 2);
+}
+
+#[test]
+fn restore_opens_kernelsu_and_switches_off_even_when_su_reports_false() {
+    let fake = Fake::new();
+    fake.set("su_lies_off", "true");
+    let err = fake.run(&mut Ui::answering(true)).unwrap_err();
+
+    assert_eq!(fake.get("ksu"), "off");
+    assert!(err.restore_failed.is_empty(), "{:?}", err.restore_failed);
+    let log = fake.get("log");
+    assert!(log.contains("ksu on") && log.contains("ksu off"), "{log}");
+
+    let stuck = Fake::new();
+    stuck.set("su_lies_off", "true");
+    stuck.set("ksu_stuck", "true");
+    let err = stuck.run(&mut Ui::answering(true)).unwrap_err();
+    assert_eq!(stuck.get("ksu"), "on");
+    assert_eq!(err.restore_failed, [strings::RESTORE_KERNELSU_FAILED]);
+}
+
+#[test]
+fn restore_waits_for_a_stale_ui_dump_without_tapping_twice() {
+    let fake = Fake::new();
+    fake.set("stale_off_after_tap", "true");
+    let summary = fake.run(&mut Ui::answering(true)).unwrap();
+
+    assert_eq!(summary.written, 2);
+    assert!(summary.restore_failed.is_empty(), "{:?}", summary.restore_failed);
+    assert_eq!(fake.get("ksu"), "off");
+    assert_eq!(fake.get("stale_off_dump"), "false");
+    let log = fake.get("log");
+    assert_eq!(log.matches("ksu off").count(), 1, "{log}");
+    assert_eq!(log.matches("ksu on").count(), 1, "{log}");
+}
