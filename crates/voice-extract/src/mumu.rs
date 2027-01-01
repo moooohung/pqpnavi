@@ -503,19 +503,17 @@ impl ScreenTrace {
     fn record(&mut self, step: &str, displays: &[UiDisplay]) {
         let mut screen = String::new();
         for display in displays {
-            let shown = display
-                .nodes
-                .iter()
-                .any(|n| is_ksu(n) || n.package_name == "android" || n.package_name.ends_with("permissioncontroller"));
+            let (shown, others): (Vec<&UiNode>, Vec<&UiNode>) = display.nodes.iter().partition(|n| {
+                is_ksu(n) || n.package_name == "android" || n.package_name.ends_with("permissioncontroller")
+            });
             let _ = writeln!(screen, "  display {:?}", display.id);
-            if !shown {
-                let mut packages: Vec<&str> = display.nodes.iter().map(|n| n.package_name.as_str()).collect();
+            if !others.is_empty() {
+                let mut packages: Vec<&str> = others.iter().map(|n| n.package_name.as_str()).collect();
                 packages.sort_unstable();
                 packages.dedup();
                 let _ = writeln!(screen, "    {}", packages.join(" "));
-                continue;
             }
-            for n in &display.nodes {
+            for n in shown {
                 if n.text.is_empty() && n.content_desc.is_empty() && !n.checkable && !is_text_field(n) {
                     continue;
                 }
@@ -536,7 +534,7 @@ impl ScreenTrace {
         }
     }
 
-    /// Write the trace and a picture of the app's display; the trace file on success.
+    /// Write the trace, and a picture if KernelSU was in front at the last look; the trace file on success.
     fn save(&self, adb: &Path, serial: &str, dir: &Path, kind: &str, error: &str) -> Option<PathBuf> {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let name = format!("{kind}-{stamp}");
@@ -555,19 +553,20 @@ impl ScreenTrace {
         }
         let file = dir.join(format!("{name}.txt"));
         std::fs::write(&file, body).ok()?;
-        if let Some(png) = screenshot(adb, serial, self.display) {
+        if let Some(png) = self.display.and_then(|id| screenshot(adb, serial, id)) {
             let _ = std::fs::write(dir.join(format!("{name}.png")), png);
         }
         Some(file)
     }
 }
 
-/// A PNG of one logical display (MuMu gives each app its own), else of the default one.
-fn screenshot(adb: &Path, serial: &str, display: Option<u32>) -> Option<Vec<u8>> {
-    let physical = display.and_then(|id| {
-        let out = new_cmd(adb).args(["-s", serial, "shell", "dumpsys", "display"]).output().ok()?;
-        parse_physical_display_id(&String::from_utf8_lossy(&out.stdout), id)
-    });
+/// A PNG of one logical display (MuMu gives each app its own); none when that display is not found.
+fn screenshot(adb: &Path, serial: &str, display: u32) -> Option<Vec<u8>> {
+    let out = new_cmd(adb).args(["-s", serial, "shell", "dumpsys", "display"]).output().ok()?;
+    let physical = parse_physical_display_id(&String::from_utf8_lossy(&out.stdout), display);
+    if physical.is_none() && display != 0 {
+        return None;
+    }
     let mut cmd = new_cmd(adb);
     cmd.args(["-s", serial, "exec-out", "screencap", "-p"]);
     if let Some(physical) = &physical {
@@ -607,6 +606,7 @@ fn drive_kernelsu(
         thread::sleep(KERNELSU_PAUSE);
         let displays = dump_ui(adb, serial)?;
         let Some(display) = displays.iter().find(|d| d.nodes.iter().any(is_ksu)) else {
+            trace.display = None;
             trace.record("KernelSU not in front", &displays);
             // A system permission question KernelSU raised itself is closed, never answered.
             let dialog = displays.iter().any(|d| {

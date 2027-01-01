@@ -250,11 +250,11 @@ dependencies = [
 
 [[package]]
 name = "gta6-install"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "gta6-pqpnavi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "navpack",
  "pqpnavi-core",
@@ -263,7 +263,7 @@ dependencies = [
 
 [[package]]
 name = "gta6-recon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "iced-x86",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "gta6-saves"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "windows-sys 0.101.0",
 ]
@@ -425,7 +425,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "navpack"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "ndk"
@@ -632,7 +632,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pqpnavi-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ebur128",
  "navpack",

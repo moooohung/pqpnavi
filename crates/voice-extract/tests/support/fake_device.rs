@@ -276,7 +276,8 @@ fn command(dev: &Device, serial: &str, words: &[String], root: bool) -> Out {
             let _ = std::fs::remove_file(dev.file(path));
             ok("")
         }
-        ["screencap", ..] => ok(b"\x89PNG fake".to_vec()),
+        ["dumpsys", "display"] => ok(b"DisplayViewport{displayId=5, uniqueId='local:77'}".to_vec()),
+        ["screencap", "-p", "-d", "77"] => ok(b"\x89PNG fake".to_vec()),
         ["uiautomator", "dump", flags @ .., path] => {
             let xml = screen_xml(dev, flags.contains(&"--windows"));
             let file = dev.file(path);
