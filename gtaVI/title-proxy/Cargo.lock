@@ -4,19 +4,19 @@ version = 4
 
 [[package]]
 name = "abi-test"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gta6-install",
 ]
 
 [[package]]
 name = "fake-original"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "gta6-install"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "gta6-title-proxy"
-version = "0.1.0"
+version = "0.2.0"

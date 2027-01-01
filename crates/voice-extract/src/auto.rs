@@ -10,13 +10,13 @@ use std::time::{Duration, Instant};
 use crate::adb::{
     AdbServerGuard, DeviceFilter, DeviceInfo, RootMode, detect_existing_root, detect_root_manager, disconnect,
     discover_emulator_ports, discover_emulator_roots, find_adb, has_downloaded_dlc_files, is_boot_completed,
-    is_emulator_serial, is_kakaonavi_installed, launch_kakaonavi, open_kakaonavi_store, probe_devices,
-    pull_from_device_cancellable, read_boot_id,
+    is_emulator_serial, is_kakaonavi_installed, probe_devices, pull_from_device_cancellable, read_boot_id,
 };
 use crate::archive::{ExtractedBundle, collect_from_paths};
 use crate::mumu::{
-    RootElevationGuard, find_mumu_instance_for_serial, find_mumu_manager, mumu_control, mumu_get_root_permission,
-    mumu_list_instances, mumu_set_root_permission, set_kernelsu_shell_permission_tracked,
+    AppStart, MUMU_ERR_MAINNX_CONNECT, RootElevationGuard, find_mumu_instance_for_serial, find_mumu_manager,
+    mumu_control_with_code, mumu_get_root_permission, mumu_list_instances, mumu_set_root_permission,
+    set_kernelsu_shell_permission,
 };
 use crate::output::detect_all_mod_dirs;
 use crate::{strings, write_selected};
@@ -30,6 +30,8 @@ pub struct AutoOptions {
     pub search_roots: Vec<PathBuf>,
     pub explicit_output: Option<PathBuf>,
     pub overwrite: bool,
+    /// Where a failed screen walk leaves what it saw.
+    pub log_dir: PathBuf,
     /// Emulator install folders; `None` looks for them on this PC.
     pub install_roots: Option<Vec<PathBuf>>,
     pub download_wait: Duration,
@@ -45,6 +47,10 @@ impl Default for AutoOptions {
             search_roots: Vec::new(),
             explicit_output: None,
             overwrite: false,
+            log_dir: std::env::var_os("LOCALAPPDATA")
+                .map_or_else(std::env::temp_dir, PathBuf::from)
+                .join("PqpNavi")
+                .join("logs"),
             install_roots: None,
             download_wait: Duration::from_secs(600),
             boot_wait: Duration::from_secs(120),
@@ -243,8 +249,27 @@ impl Run<'_> {
         if is_kakaonavi_installed(self.adb, &emulator) {
             return Ok(emulator);
         }
-        open_kakaonavi_store(self.adb, &emulator);
-        Err(failed(strings::AUTO_KAKAONAVI_MISSING))
+        match self.show_store(&emulator)? {
+            Some(file) => Err(Stop::Failed(format!(
+                "{}\n{}",
+                strings::AUTO_KAKAONAVI_MISSING,
+                strings::screen_evidence(&file.display().to_string())
+            ))),
+            None => Err(failed(strings::AUTO_KAKAONAVI_MISSING)),
+        }
+    }
+
+    /// Open KakaoNavi's store page for the user; the trace file when it never came to the front.
+    fn show_store(&self, serial: &str) -> Result<Option<PathBuf>, Stop> {
+        let mut store = AppStart::kakaonavi_store();
+        let deadline = Instant::now() + self.opts.boot_wait;
+        while !store.ensure_front(self.adb, serial) {
+            if store.unresolvable() || Instant::now() >= deadline {
+                return Ok(store.save(self.adb, serial, &self.opts.log_dir, strings::AUTO_KAKAONAVI_MISSING));
+            }
+            self.pause()?;
+        }
+        Ok(None)
     }
 
     fn has_mumu_instance(&self) -> bool {
@@ -279,9 +304,27 @@ impl Run<'_> {
             }
             self.check_cancel()?;
             self.cb.on_status(strings::AUTO_STARTING_EMULATOR);
-            mumu_control(&mgr, instance.index, "launch")?;
+            self.control_with_retry(&mgr, instance.index, "launch")?;
         }
         self.wait_for_boot(&mgr, instance.index, None)
+    }
+
+    /// Run `MuMuManager control`, retrying only `-503` (mainnx not yet ready) within `boot_wait`.
+    fn control_with_retry(&self, mgr: &Path, index: u32, action: &str) -> Result<(), Stop> {
+        let deadline = Instant::now() + self.opts.boot_wait;
+        loop {
+            self.check_cancel()?;
+            match mumu_control_with_code(mgr, index, action) {
+                Ok(()) => return Ok(()),
+                Err((Some(MUMU_ERR_MAINNX_CONNECT), msg)) => {
+                    if Instant::now() >= deadline {
+                        return Err(Stop::Failed(msg));
+                    }
+                    self.pause()?;
+                }
+                Err((_, msg)) => return Err(Stop::Failed(msg)),
+            }
+        }
     }
 
     /// Wait until the MuMu instance has booted, and after a restart until its boot id is a new one.
@@ -346,14 +389,14 @@ impl Run<'_> {
             return Err(Stop::Cancelled);
         }
         self.check_cancel()?;
-        let mut guard = RootElevationGuard::new(self.adb.to_path_buf(), serial.to_string());
+        let mut guard = RootElevationGuard::new(self.adb.to_path_buf(), serial.to_string(), self.opts.log_dir.clone());
         if let Some((mgr, index)) = mumu_off {
             guard.enabled_mumu_root = Some((mgr.clone(), index));
             self.root = Some(guard);
             self.cb.on_status(strings::AUTO_RESTARTING_EMULATOR);
             let old_boot = read_boot_id(self.adb, serial);
             mumu_set_root_permission(&mgr, index, true)?;
-            mumu_control(&mgr, index, "restart")?;
+            self.control_with_retry(&mgr, index, "restart")?;
             self.wait_for_boot(&mgr, index, old_boot.as_deref())?;
             mode = detect_existing_root(self.adb, serial);
         } else {
@@ -362,7 +405,8 @@ impl Run<'_> {
         if mode == RootMode::None && kernelsu {
             self.cb.on_status(strings::AUTO_ENABLING_ROOT);
             let mut tapped = false;
-            let res = set_kernelsu_shell_permission_tracked(self.adb, serial, true, self.cancel, &mut tapped);
+            let log_dir = &self.opts.log_dir;
+            let res = set_kernelsu_shell_permission(self.adb, serial, true, self.cancel, &mut tapped, log_dir);
             if tapped && let Some(guard) = self.root.as_mut() {
                 guard.enabled_kernelsu_shell = true;
             }
@@ -379,7 +423,8 @@ impl Run<'_> {
         if mode == RootMode::None || !is_emulator_serial(serial) || has_downloaded_dlc_files(self.adb, serial, mode) {
             return Ok(());
         }
-        launch_kakaonavi(self.adb, serial);
+        let mut app = AppStart::kakaonavi();
+        app.ensure_front(self.adb, serial);
         self.cb.on_status(strings::AUTO_WAITING_DOWNLOAD);
         let deadline = Instant::now() + self.opts.download_wait;
         while Instant::now() < deadline {
@@ -387,8 +432,12 @@ impl Run<'_> {
             if has_downloaded_dlc_files(self.adb, serial, mode) {
                 return Ok(());
             }
+            app.ensure_front(self.adb, serial);
         }
         self.notices.push(strings::AUTO_NO_DOWNLOAD.into());
+        if let Some(file) = app.save(self.adb, serial, &self.opts.log_dir, strings::AUTO_NO_DOWNLOAD) {
+            self.notices.push(strings::screen_evidence(&file.display().to_string()));
+        }
         Ok(())
     }
 

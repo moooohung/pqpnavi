@@ -168,6 +168,10 @@ pub fn internal_failed(count: usize) -> String {
     format!("앱에서 받은 목소리 {count}개는 파일이 온전하지 않아 가져오지 않았습니다.")
 }
 
+pub fn screen_evidence(path: &str) -> String {
+    format!("화면 기록: {path}")
+}
+
 pub fn auto_writing_to(path: &str) -> String {
     format!("저장하는 중: {path}")
 }
