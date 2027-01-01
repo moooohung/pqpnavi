@@ -163,3 +163,137 @@ pub fn detect_mod_dir(search_roots: &[PathBuf]) -> Option<PathBuf> {
     }
     None
 }
+
+/// Mod folders of every GTA IV or GTA 6 install on this PC that really has PqpNavi: found through
+/// Steam's libraries, Rockstar's registry entries, running games and `search_roots`.
+pub fn detect_all_mod_dirs(search_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut candidates = search_roots.to_vec();
+    #[cfg(windows)]
+    {
+        candidates.extend(steam_game_dirs());
+        candidates.extend(rockstar_game_dirs());
+        candidates.extend(running_game_dirs());
+    }
+    installed_mod_dirs(&candidates)
+}
+
+/// The `PqpNavi` folder of each candidate where the mod is installed: `PqpNavi.asi` in the folder,
+/// its `plugins` or `scripts`, or the title with the `PqpNavi6.dll` that `gta6-install` puts beside it.
+pub fn installed_mod_dirs(candidates: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    let mut seen = Vec::new();
+    for dir in candidates {
+        let mut bases: Vec<PathBuf> = [dir.clone(), dir.join("plugins"), dir.join("scripts")]
+            .into_iter()
+            .filter(|base| base.join("PqpNavi.asi").is_file())
+            .collect();
+        if dir.join("game_scarlett_master.exe").is_file() && dir.join("PqpNavi6.dll").is_file() {
+            bases.push(dir.clone());
+        }
+        for base in bases {
+            let target = base.join("PqpNavi");
+            let key = target.to_string_lossy().replace('/', "\\").to_lowercase();
+            if !seen.contains(&key) {
+                seen.push(key);
+                found.push(target);
+            }
+        }
+    }
+    found
+}
+
+/// The library folders listed in Steam's `steamapps/libraryfolders.vdf`.
+pub fn parse_steam_library_paths(vdf: &str) -> Vec<PathBuf> {
+    vdf.lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("\"path\"")?.trim();
+            let value = rest.strip_prefix('"')?.strip_suffix('"')?;
+            Some(PathBuf::from(value.replace("\\\\", "\\")))
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn registry_dirs(hive: winreg::HKEY, key: &str, value: &str) -> Vec<PathBuf> {
+    use winreg::RegKey;
+    use winreg::enums::{KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+    let mut dirs = Vec::new();
+    for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(key, KEY_READ | view) else {
+            continue;
+        };
+        if let Ok(text) = key.get_value::<String, _>(value) {
+            dirs.push(PathBuf::from(text.trim().trim_matches('"')));
+        }
+    }
+    dirs
+}
+
+#[cfg(windows)]
+fn steam_game_dirs() -> Vec<PathBuf> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let mut libraries = registry_dirs(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath");
+    libraries.extend(registry_dirs(HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"));
+    for steam in libraries.clone() {
+        if let Ok(vdf) = fs::read_to_string(steam.join("steamapps").join("libraryfolders.vdf")) {
+            libraries.extend(parse_steam_library_paths(&vdf));
+        }
+    }
+    let mut games = Vec::new();
+    for library in libraries {
+        let Ok(entries) = fs::read_dir(library.join("steamapps").join("common")) else {
+            continue;
+        };
+        for game in entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.is_dir()) {
+            games.push(game.join("GTAIV"));
+            games.push(game);
+        }
+    }
+    games
+}
+
+#[cfg(windows)]
+fn rockstar_game_dirs() -> Vec<PathBuf> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+    let mut dirs = Vec::new();
+    for view in [KEY_WOW64_32KEY, KEY_WOW64_64KEY] {
+        let Ok(games) =
+            RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(r"SOFTWARE\Rockstar Games", KEY_READ | view)
+        else {
+            continue;
+        };
+        for name in games.enum_keys().filter_map(Result::ok) {
+            if let Ok(game) = games.open_subkey_with_flags(&name, KEY_READ | view)
+                && let Ok(folder) = game.get_value::<String, _>("InstallFolder")
+            {
+                let folder = PathBuf::from(folder.trim().trim_matches('"'));
+                dirs.push(folder.join("GTAIV"));
+                dirs.push(folder);
+            }
+        }
+    }
+    dirs
+}
+
+/// Folders of running GTA games; the GTA 6 engines run from folders inside the game folder.
+#[cfg(windows)]
+fn running_game_dirs() -> Vec<PathBuf> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    const GAMES: &[&str] = &["GTAIV.exe", "game_scarlett_master.exe", "victory.exe", "leonida.exe"];
+    let Ok(mut system) = System::new() else {
+        return Vec::new();
+    };
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+    system
+        .processes()
+        .values()
+        .filter(|p| GAMES.iter().any(|g| p.name().eq_ignore_ascii_case(g)))
+        .filter_map(|p| p.exe())
+        .flat_map(|exe| exe.ancestors().skip(1).take(4).map(Path::to_path_buf))
+        .collect()
+}

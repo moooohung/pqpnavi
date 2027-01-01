@@ -1,10 +1,13 @@
+mod common;
+
 use std::io::{Cursor, Write};
 
+use common::{synthetic_dlc, synthetic_mp3, write_zip_bytes};
 use navpack::Archive;
 use pqpnavi_voice_extract::adb::{
-    AdbServerGuard, DeviceFilter, discover_emulator_ports, find_adb_in_install_roots, is_complete_dlc_name,
-    is_emulator_serial, mumu_port_from_instance_name, parse_adb_devices, parse_mumu_adb_host_port, parse_pm_paths,
-    pull_from_device,
+    AdbServerGuard, DeviceFilter, deduplicate_devices, discover_emulator_ports, find_adb_in_install_roots,
+    is_complete_dlc_name, is_emulator_serial, mumu_port_from_instance_name, parse_adb_devices,
+    parse_mumu_adb_host_port, parse_pm_paths, probe_devices, pull_from_device,
 };
 use pqpnavi_voice_extract::archive::{DEFAULT_VOICE_ID, MAX_TSV_BYTES, collect_from_paths, is_safe_id};
 use pqpnavi_voice_extract::arsc::{parse_raw_resource_paths, parse_raw_resource_paths_checked};
@@ -14,35 +17,6 @@ use pqpnavi_voice_extract::write_bundle;
 use tempfile::tempdir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
-
-/// Minimal valid MPEG-1 Layer III frame (128 kbps, 44.1 kHz, 417 bytes).
-fn synthetic_mp3(seed: u8) -> Vec<u8> {
-    let mut frame = vec![seed; 417];
-    frame[0] = 0xFF;
-    frame[1] = 0xFB; // MPEG-1, Layer III, no CRC
-    frame[2] = 0x90; // 128 kbps, 44100 Hz, no padding
-    frame[3] = 0x00;
-    frame
-}
-
-/// Minimal valid `.dlc` archive accepted by `navpack::Archive::parse`.
-fn synthetic_dlc(entries: &[(u16, Vec<u8>)]) -> Vec<u8> {
-    let count = entries.len() as u16;
-    let table_end = 2 + entries.len() * 10;
-    let mut out = Vec::new();
-    out.extend_from_slice(&count.to_be_bytes());
-    let mut offset = table_end as u32;
-    for (id, data) in entries {
-        out.extend_from_slice(&id.to_be_bytes());
-        out.extend_from_slice(&offset.to_be_bytes());
-        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        offset += data.len() as u32;
-    }
-    for (_, data) in entries {
-        out.extend_from_slice(data);
-    }
-    out
-}
 
 /// Build a synthetic `resources.arsc` with UTF-8 string pools mapping `raw/<key>` -> `<path>`.
 fn synthetic_arsc(raw_entries: &[(&str, &str)]) -> Vec<u8> {
@@ -143,20 +117,6 @@ fn synthetic_arsc(raw_entries: &[(&str, &str)]) -> Vec<u8> {
     out.extend_from_slice(&global_pool);
     out.extend_from_slice(&pkg);
     out
-}
-
-fn write_zip_bytes(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
-    let mut cursor = Cursor::new(Vec::new());
-    {
-        let mut writer = ZipWriter::new(&mut cursor);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        for (name, data) in entries {
-            writer.start_file(*name, opts).unwrap();
-            writer.write_all(data).unwrap();
-        }
-        writer.finish().unwrap();
-    }
-    cursor.into_inner()
 }
 
 #[test]
@@ -314,6 +274,8 @@ fn main() {{
         println!("uid=0(root) gid=0(root)");
     }} else if joined.contains("ls -1 '/data/user/0/com.locnall.KimGiSa/files/KakaoNavi/KakaoNaviSDK/DlContent'") {{
         println!("voice_dl.dlc\nvoice_dl_info.dlc\nvoice_dl_temp.dlc");
+    }} else if joined.contains("wc -c") && joined.contains("voice_dl.dlc") {{
+        println!("{}");
     }} else if joined.contains("exec-out cat /data/user/0/com.locnall.KimGiSa/files/KakaoNavi/KakaoNaviSDK/DlContent/voice_dl.dlc") {{
         let bytes = std::fs::read({:?}).unwrap();
         std::io::stdout().write_all(&bytes).unwrap();
@@ -322,6 +284,7 @@ fn main() {{
     }}
 }}
 "#,
+        dlc_bytes.len(),
         dl_file.to_string_lossy().into_owned()
     );
     std::fs::write(&fake_src, src).unwrap();
@@ -473,6 +436,10 @@ fn main() {{
                 println!("voice_su.dlc");
                 return;
             }}
+            if after_c.contains("wc -c") && after_c.contains("voice_su.dlc") {{
+                println!("{}");
+                return;
+            }}
             if after_c.contains("cat ") && after_c.contains("voice_su.dlc") {{
                 let bytes = std::fs::read({:?}).unwrap();
                 std::io::stdout().write_all(&bytes).unwrap();
@@ -483,6 +450,7 @@ fn main() {{
     std::process::exit(1);
 }}
 "#,
+        dlc_bytes.len(),
         dl_file.to_string_lossy().into_owned()
     );
     std::fs::write(&fake_src, src).unwrap();
@@ -535,6 +503,10 @@ fn main() {{
         println!("voice_b.dlc");
         return;
     }}
+    if serial == "dev-has-navi" && joined.contains("wc -c") && joined.contains("voice_b.dlc") {{
+        println!("{}");
+        return;
+    }}
     if serial == "dev-has-navi" && joined.contains("exec-out cat") && joined.contains("voice_b.dlc") {{
         let bytes = std::fs::read({:?}).unwrap();
         std::io::stdout().write_all(&bytes).unwrap();
@@ -543,6 +515,7 @@ fn main() {{
     std::process::exit(1);
 }}
 "#,
+        dlc_bytes.len(),
         dl_file.to_string_lossy().into_owned()
     );
     std::fs::write(&fake_src, src).unwrap();
@@ -632,6 +605,10 @@ fn main() {{
         println!("../evil.dlc\n..\\evil2.dlc\nvoice_fallback.dlc");
         return;
     }}
+    if joined.contains("wc -c") && joined.contains("voice_fallback.dlc") {{
+        println!("{}");
+        return;
+    }}
     if joined.contains("exec-out cat") {{
         assert!(!joined.contains("evil"), "unsafe name should never be read: {{}}", joined);
         if joined.contains("voice_fallback.dlc") {{
@@ -643,6 +620,7 @@ fn main() {{
     std::process::exit(1);
 }}
 "#,
+        std::fs::metadata(&dl_file).unwrap().len(),
         dl_file.to_string_lossy().into_owned()
     );
     std::fs::write(&fake_src, src).unwrap();
@@ -729,4 +707,125 @@ fn output_preserves_existing_tsv_and_does_not_clobber() {
     assert_eq!(write_file_atomic(&target, b"first", false).unwrap(), WriteStatus::Written);
     assert_eq!(write_file_atomic(&target, b"second", false).unwrap(), WriteStatus::SkippedExisting);
     assert_eq!(std::fs::read(&target).unwrap(), b"first");
+}
+
+#[test]
+fn deduplicates_devices_by_boot_id_and_prefers_configured_port() {
+    let tmp = tempdir().unwrap();
+    let fake_src = tmp.path().join("fake_dedup_adb.rs");
+    let fake_exe = tmp.path().join(if cfg!(windows) { "fake_dedup_adb.exe" } else { "fake_dedup_adb" });
+    let src = r#"use std::env;
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args == ["devices"] {
+        println!("List of devices attached");
+        println!("emulator-5554\tdevice");
+        println!("127.0.0.1:5555\tdevice");
+        println!("127.0.0.1:7555\tdevice");
+        println!("127.0.0.1:16384\tdevice");
+        println!("192.168.0.10:5555\tdevice");
+        println!("PHONEUSB1\tdevice");
+        println!("UNREADABLE1\tdevice");
+        println!("OFFLINE1\toffline");
+        return;
+    }
+    let joined = args.join(" ");
+    if joined.contains("/proc/sys/kernel/random/boot_id") {
+        if args[1] == "emulator-5554" || args[1] == "127.0.0.1:5555" || args[1] == "127.0.0.1:7555" || args[1] == "127.0.0.1:16384" {
+            println!("11111111-2222-3333-4444-555555555555");
+            return;
+        }
+        if args[1] == "192.168.0.10:5555" || args[1] == "PHONEUSB1" {
+            println!("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+            return;
+        }
+        std::process::exit(1);
+    }
+    std::process::exit(1);
+}
+"#;
+    std::fs::write(&fake_src, src).unwrap();
+    let status = std::process::Command::new("rustc")
+        .args([&fake_src.to_string_lossy(), "-o", &fake_exe.to_string_lossy()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to compile fake dedup adb");
+
+    let preferred = vec!["127.0.0.1:16384".to_string(), "127.0.0.1:7555".to_string()];
+    let devices = probe_devices(&fake_exe, &[]).unwrap();
+    assert_eq!(devices.len(), 4, "expected 1 emu, 1 phone, 1 unreadable, 1 offline: {devices:?}");
+
+    let deduped = deduplicate_devices(
+        &fake_exe,
+        parse_adb_devices(
+            "List of devices attached\nemulator-5554\tdevice\n127.0.0.1:5555\tdevice\n127.0.0.1:7555\tdevice\n127.0.0.1:16384\tdevice\n192.168.0.10:5555\tdevice\nPHONEUSB1\tdevice\nUNREADABLE1\tdevice\nOFFLINE1\toffline\n",
+        ),
+        &preferred,
+    );
+    let serials: Vec<&str> = deduped.iter().map(|d| d.serial.as_str()).collect();
+    assert_eq!(serials, vec!["127.0.0.1:16384", "PHONEUSB1", "UNREADABLE1", "OFFLINE1"]);
+}
+
+#[test]
+fn reports_root_manager_notice_when_kernelsu_or_magisk_installed() {
+    let tmp = tempdir().unwrap();
+    let dummy_dlc = tmp.path().join("sample.dlc");
+    std::fs::write(&dummy_dlc, synthetic_dlc(&[(300, synthetic_mp3(7))])).unwrap();
+
+    for (pkg, expected_name) in [("me.weishu.kernelsu", "KernelSU"), ("com.topjohnwu.magisk", "Magisk")] {
+        let fake_src = tmp.path().join(format!("fake_mgr_{expected_name}.rs"));
+        let fake_exe = tmp.path().join(format!("fake_mgr_{expected_name}{}", if cfg!(windows) { ".exe" } else { "" }));
+        let src = format!(
+            r#"use std::env;
+fn main() {{
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args == ["devices"] {{
+        println!("List of devices attached\n127.0.0.1:16384\tdevice");
+        return;
+    }}
+    let joined = args.join(" ");
+    if joined.contains("shell ls -1 /sdcard/") {{
+        println!("sample.dlc");
+        return;
+    }}
+    if joined.contains(" pull ") {{
+        let dest = args.last().unwrap();
+        std::fs::copy({:?}, dest).unwrap();
+        return;
+    }}
+    if joined.contains("shell id") {{
+        println!("uid=2000(shell) gid=2000(shell)");
+        return;
+    }}
+    if joined.contains("su -c id") {{
+        std::process::exit(1);
+    }}
+    if joined.contains("pm path {pkg}") {{
+        println!("package:/data/app/{pkg}/base.apk");
+        return;
+    }}
+    if joined.contains("pm path com.locnall.KimGiSa") {{
+        std::process::exit(1);
+    }}
+    std::process::exit(1);
+}}
+"#,
+            dummy_dlc.to_string_lossy().into_owned()
+        );
+        std::fs::write(&fake_src, src).unwrap();
+        let status = std::process::Command::new("rustc")
+            .args([&fake_src.to_string_lossy(), "-o", &fake_exe.to_string_lossy()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to compile fake mgr adb for {expected_name}");
+
+        let staging = tmp.path().join(format!("staging_{expected_name}"));
+        let pulled = pull_from_device(&fake_exe, &staging, &[], None, DeviceFilter::EmulatorOnly).unwrap();
+        assert!(!pulled.used_root);
+        assert!(
+            pulled.notices.iter().any(|n| n.contains(expected_name) && n.contains("com.android.shell")),
+            "expected {expected_name} notice, got: {:?}",
+            pulled.notices
+        );
+    }
 }

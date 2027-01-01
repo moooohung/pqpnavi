@@ -4,10 +4,11 @@
 //! Never roots, patches, exploits, or starts an emulator. Internal storage is only read
 //! when the device or emulator already has root enabled by its owner.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -49,6 +50,11 @@ fn new_cmd(program: impl AsRef<std::ffi::OsStr>) -> Command {
 
 pub const KAKAONAVI_PACKAGE: &str = "com.locnall.KimGiSa";
 
+/// Known root managers that hide `su` from `com.android.shell` until allowed by the owner.
+const ROOT_MANAGERS: &[(&str, &str)] = &[("me.weishu.kernelsu", "KernelSU"), ("com.topjohnwu.magisk", "Magisk")];
+
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
+
 /// App-private internal storage directories confirmed from the decompiled app
 /// (`getFilesDir() + "/KakaoNavi/KakaoNaviSDK/DlContent/"`).
 pub const INTERNAL_DLC_DIRS: &[&str] = &[
@@ -61,6 +67,9 @@ pub const EXTERNAL_DLC_DIRS: &[&str] = &[
     "/sdcard/Android/data/com.locnall.KimGiSa/files/KakaoNavi/KakaoNaviSDK/DlContent",
     "/sdcard/Android/data/com.locnall.KimGiSa/files/KNSDK",
 ];
+
+/// App WebView HTTP cache directory where KakaoNavi stores the voice list JSON.
+pub const INTERNAL_CACHE_DIR: &str = "/data/user/0/com.locnall.KimGiSa/cache/WebView/Default/HTTP Cache/Cache_Data";
 
 /// Default local adb ports used by common Windows Android emulators.
 pub const EMULATOR_ADB_PORTS: &[&str] = &[
@@ -78,7 +87,7 @@ pub struct DeviceInfo {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RootMode {
+pub enum RootMode {
     None,
     Direct,
     Su,
@@ -377,12 +386,24 @@ fn registry_emulator_install_roots() -> Vec<PathBuf> {
     roots
 }
 
+fn is_tcp_port_open(addr: &str, timeout: Duration) -> bool {
+    let Ok(sock) = addr.parse::<SocketAddr>() else {
+        return true;
+    };
+    TcpStream::connect_timeout(&sock, timeout).is_ok()
+}
+
+fn connect_open_addrs(adb: &Path, connect_addrs: &[String]) {
+    for addr in connect_addrs {
+        if is_tcp_port_open(addr, TCP_CONNECT_TIMEOUT) {
+            let _ = new_cmd(adb).args(["connect", addr]).output();
+        }
+    }
+}
+
 /// Safe TCP check that does NOT start or stop an adb server.
 pub fn is_adb_server_running() -> bool {
-    let Ok(addr) = DEFAULT_ADB_SERVER_ADDR.parse::<SocketAddr>() else {
-        return false;
-    };
-    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+    is_tcp_port_open(DEFAULT_ADB_SERVER_ADDR, TCP_CONNECT_TIMEOUT)
 }
 
 /// Stops an adb server on drop ONLY if this tool started it (i.e. it was not running beforehand).
@@ -396,6 +417,22 @@ impl<'a> AdbServerGuard<'a> {
     /// Create a guard using a live TCP check on `127.0.0.1:5037`.
     pub fn acquire(adb: &'a Path) -> Self {
         Self::new_with_state(adb, is_adb_server_running())
+    }
+
+    /// Start the server now when none runs, so that guards taken by later calls leave it alone and
+    /// this one stops it at the end. Its pipes are closed: a server holding them would hang the caller.
+    pub fn start(adb: &'a Path) -> Self {
+        let mut guard = Self::acquire(adb);
+        if !guard.server_was_running {
+            let _ = new_cmd(adb)
+                .arg("start-server")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            guard.invoked = true;
+        }
+        guard
     }
 
     /// Create a guard with an explicit pre-existing server state (useful for tests).
@@ -473,20 +510,30 @@ pub struct AdbPullResult {
     pub serial: String,
     pub apk_files: Vec<PathBuf>,
     pub extra_dlc_files: Vec<PathBuf>,
+    pub voice_names: BTreeMap<String, String>,
     pub notices: Vec<String>,
     pub used_root: bool,
+    /// Downloaded voices that could not be read whole and were left out.
+    pub failed_voices: usize,
+    pub root_manager: Option<&'static str>,
 }
 
 /// List currently connected adb devices without pulling files.
-/// When `try_emulator_ports` is true, attempts local emulator connects first.
+/// Deduplicates ready serials that share the same `boot_id`.
 pub fn probe_devices(adb: &Path, connect_addrs: &[String]) -> Result<Vec<DeviceInfo>, String> {
     let mut guard = AdbServerGuard::acquire(adb);
     guard.mark_invoked();
-    for addr in connect_addrs {
-        let _ = new_cmd(adb).args(["connect", addr]).output();
-    }
+    connect_open_addrs(adb, connect_addrs);
     let out = run_adb(adb, &["devices"])?;
-    Ok(parse_adb_devices(&out))
+    Ok(deduplicate_devices(adb, parse_adb_devices(&out), connect_addrs))
+}
+
+impl AdbPullResult {
+    /// The files to read. Downloaded voices come first: for one id the first file wins, and the app
+    /// may have downloaded a newer copy of the voice its APK ships.
+    pub fn inputs(&self) -> Vec<PathBuf> {
+        self.extra_dlc_files.iter().chain(&self.apk_files).cloned().collect()
+    }
 }
 
 /// Pull downloaded `.dlc` files (external, and internal if root is already enabled)
@@ -502,20 +549,32 @@ pub fn pull_from_device(
     target_serial: Option<&str>,
     filter: DeviceFilter,
 ) -> Result<AdbPullResult, String> {
+    pull_from_device_cancellable(adb, staging_dir, connect_addrs, target_serial, filter, &AtomicBool::new(false))
+}
+
+/// [`pull_from_device`] that stops between files once `cancel` is set, returning what it has.
+pub fn pull_from_device_cancellable(
+    adb: &Path,
+    staging_dir: &Path,
+    connect_addrs: &[String],
+    target_serial: Option<&str>,
+    filter: DeviceFilter,
+    cancel: &AtomicBool,
+) -> Result<AdbPullResult, String> {
+    let cancelled = || cancel.load(Ordering::Relaxed);
     let mut guard = AdbServerGuard::acquire(adb);
     guard.mark_invoked();
-    for addr in connect_addrs {
-        let _ = new_cmd(adb).args(["connect", addr]).output();
-    }
+    connect_open_addrs(adb, connect_addrs);
 
     let devices_out = run_adb(adb, &["devices"])?;
     let devices = parse_adb_devices(&devices_out);
     if devices.is_empty() {
         return Err(
-            "연결된 안드로이드 기기나 에뮬레이터가 없습니다. USB 디버깅 허용 상태 또는 에뮬레이터 실행 여부를 확인해 주세요."
+            "연결된 기기나 에뮬레이터가 없습니다. 에뮬레이터가 켜져 있는지, 휴대폰의 USB 디버깅이 허용됐는지 확인해 주세요."
                 .into(),
         );
     }
+    let devices = if target_serial.is_none() { deduplicate_devices(adb, devices, connect_addrs) } else { devices };
     let serial = select_device(adb, &devices, target_serial, filter)?;
     let serial = serial.as_str();
 
@@ -534,7 +593,11 @@ pub fn pull_from_device(
             continue;
         }
         for entry in String::from_utf8_lossy(&out.stdout).lines().map(str::trim) {
-            if !is_complete_dlc_name(entry) || !crate::archive::is_safe_id(entry) || seen_dlc_names.contains(entry) {
+            if cancelled()
+                || !is_complete_dlc_name(entry)
+                || !crate::archive::is_safe_id(entry)
+                || seen_dlc_names.contains(entry)
+            {
                 continue;
             }
             let remote_file = format!("{remote_dir}/{entry}");
@@ -552,7 +615,10 @@ pub fn pull_from_device(
 
     // Route 2: internal app storage (`getFilesDir()`), only if root is ALREADY enabled.
     let root_mode = detect_existing_root(adb, serial);
+    let mut root_manager = None;
+    let mut voice_names = BTreeMap::new();
     let mut internal_count = 0usize;
+    let mut failed = BTreeSet::new();
     match root_mode {
         RootMode::Direct | RootMode::Su => {
             for remote_dir in INTERNAL_DLC_DIRS {
@@ -561,7 +627,8 @@ pub fn pull_from_device(
                     continue;
                 };
                 for entry in listing.lines().map(str::trim) {
-                    if !is_complete_dlc_name(entry)
+                    if cancelled()
+                        || !is_complete_dlc_name(entry)
                         || !crate::archive::is_safe_id(entry)
                         || seen_dlc_names.contains(entry)
                     {
@@ -569,28 +636,47 @@ pub fn pull_from_device(
                     }
                     let remote_file = format!("{remote_dir}/{entry}");
                     let local_file = dlc_dir.join(entry);
-                    if let Some(bytes) = read_root_file(adb, serial, root_mode, &remote_file)
-                        && !bytes.is_empty()
-                        && std::fs::write(&local_file, &bytes).is_ok()
-                    {
+                    // Only a copy as long as the device's file counts; a root shell's error text does not.
+                    let copied = remote_file_size(adb, serial, root_mode, &remote_file)
+                        .filter(|&size| size > 0)
+                        .is_some_and(|size| {
+                            read_root_file(adb, serial, root_mode, &remote_file).is_some_and(|bytes| {
+                                bytes.len() as u64 == size && std::fs::write(&local_file, &bytes).is_ok()
+                            })
+                        });
+                    if copied {
                         seen_dlc_names.insert(entry.to_string());
                         extra_dlc_files.push(local_file);
+                        failed.remove(entry);
                         internal_count += 1;
+                    } else {
+                        failed.insert(entry.to_string());
                     }
                 }
             }
+            if !cancelled() {
+                voice_names = read_app_voice_names(adb, serial, root_mode);
+            }
             if internal_count > 0 {
-                notices.push(format!(
-                    "이미 켜져 있는 루트 권한을 이용해 내부 앱 저장소에서 내려받은 목소리 {internal_count}개를 가져왔습니다."
-                ));
-            } else {
+                notices.push(crate::strings::internal_pulled(internal_count));
+            } else if failed.is_empty() {
                 notices.push(
-                    "내부 앱 저장소에 접근했으나 내려받은 목소리(.dlc)가 없습니다. 카카오내비 앱에서 원하는 목소리를 내려받은 뒤 다시 실행해 주세요."
+                    "앱 내부 저장소를 열었지만 받은 목소리(.dlc)가 없습니다. 카카오내비 앱에서 원하는 목소리를 받은 뒤 다시 실행해 주세요."
                         .into(),
                 );
             }
+            if !failed.is_empty() {
+                notices.push(crate::strings::internal_failed(failed.len()));
+            }
         }
-        RootMode::None => notices.push(crate::strings::NOTICE_INTERNAL_NO_ROOT.into()),
+        RootMode::None => {
+            root_manager = detect_root_manager(adb, serial);
+            if let Some(manager) = root_manager {
+                notices.push(crate::strings::notice_internal_root_manager(manager));
+            } else {
+                notices.push(crate::strings::NOTICE_INTERNAL_NO_ROOT.into());
+            }
+        }
     }
 
     // Also pull the installed app's own APKs for the bundled default voice and effects.
@@ -601,6 +687,9 @@ pub fn pull_from_device(
             let apk_dir = staging_dir.join("apks");
             std::fs::create_dir_all(&apk_dir).map_err(|e| format!("임시 폴더를 만들지 못했습니다: {e}"))?;
             for (idx, remote) in remote_apks.iter().enumerate() {
+                if cancelled() {
+                    break;
+                }
                 let file_name = remote
                     .rsplit('/')
                     .next()
@@ -615,9 +704,9 @@ pub fn pull_from_device(
         }
     }
 
-    if apk_files.is_empty() && extra_dlc_files.is_empty() {
+    if apk_files.is_empty() && extra_dlc_files.is_empty() && !cancelled() {
         return Err(format!(
-            "기기({serial})에서 카카오내비({KAKAONAVI_PACKAGE}) 설치 파일과 내려받은 목소리를 모두 찾지 못했습니다."
+            "기기({serial})에서 카카오내비({KAKAONAVI_PACKAGE}) 앱과 받은 목소리를 찾지 못했습니다. 앱 설치 여부를 확인해 주세요."
         ));
     }
 
@@ -625,8 +714,11 @@ pub fn pull_from_device(
         serial: serial.to_string(),
         apk_files,
         extra_dlc_files,
+        voice_names,
         notices,
         used_root: root_mode != RootMode::None,
+        failed_voices: failed.len(),
+        root_manager,
     })
 }
 
@@ -690,7 +782,78 @@ pub fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn detect_existing_root(adb: &Path, serial: &str) -> RootMode {
+/// Group ready serials by `/proc/sys/kernel/random/boot_id` so one device appears once.
+/// Prefers the earliest serial in `preferred_addrs`, then USB over Wi-Fi, then `host:port` over `emulator-*`.
+/// Non-ready devices and serials whose `boot_id` cannot be read are kept as they are.
+pub fn deduplicate_devices(adb: &Path, devices: Vec<DeviceInfo>, preferred_addrs: &[String]) -> Vec<DeviceInfo> {
+    let mut out: Vec<DeviceInfo> = Vec::new();
+    let mut by_boot: HashMap<String, (usize, (u8, usize))> = HashMap::new();
+
+    for dev in devices {
+        if dev.state != "device" {
+            out.push(dev);
+            continue;
+        }
+        let Some(boot_id) = read_boot_id(adb, &dev.serial) else {
+            out.push(dev);
+            continue;
+        };
+        let rank = serial_rank(&dev.serial, preferred_addrs);
+        if let Some((slot, best_rank)) = by_boot.get_mut(&boot_id) {
+            if rank < *best_rank {
+                *best_rank = rank;
+                out[*slot] = dev;
+            }
+        } else {
+            let slot = out.len();
+            by_boot.insert(boot_id, (slot, rank));
+            out.push(dev);
+        }
+    }
+    out
+}
+
+fn serial_rank(serial: &str, preferred_addrs: &[String]) -> (u8, usize) {
+    if let Some(idx) = preferred_addrs.iter().position(|a| a == serial) {
+        return (0, idx);
+    }
+    if !is_emulator_serial(serial) && !serial.contains(':') {
+        return (1, 0);
+    }
+    if serial.starts_with("127.0.0.1:") || serial.starts_with("localhost:") {
+        return (2, 0);
+    }
+    if !is_emulator_serial(serial) {
+        return (3, 0);
+    }
+    (4, 0)
+}
+
+/// The id of the running boot, which changes when the device restarts.
+pub fn read_boot_id(adb: &Path, serial: &str) -> Option<String> {
+    let out = new_cmd(adb).args(["-s", serial, "shell", "cat", "/proc/sys/kernel/random/boot_id"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    Some(id)
+}
+
+pub fn detect_root_manager(adb: &Path, serial: &str) -> Option<&'static str> {
+    for &(pkg, name) in ROOT_MANAGERS {
+        if let Ok(pm_out) = run_adb(adb, &["-s", serial, "shell", "pm", "path", pkg])
+            && !parse_pm_paths(&pm_out).is_empty()
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
+pub fn detect_existing_root(adb: &Path, serial: &str) -> RootMode {
     if let Ok(out) = new_cmd(adb).args(["-s", serial, "shell", "id"]).output()
         && out.status.success()
         && String::from_utf8_lossy(&out.stdout).contains("uid=0")
@@ -718,17 +881,181 @@ fn run_root_stdout(adb: &Path, serial: &str, mode: RootMode, cmd: &str) -> Optio
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn remote_file_size(adb: &Path, serial: &str, mode: RootMode, remote_file: &str) -> Option<u64> {
+    let cmd = format!("wc -c < {}", shell_single_quote(remote_file));
+    let out = run_root_stdout(adb, serial, mode, &cmd)?;
+    out.split_whitespace().next()?.parse::<u64>().ok()
+}
+
 fn read_root_file(adb: &Path, serial: &str, mode: RootMode, remote_file: &str) -> Option<Vec<u8>> {
-    let cmd = format!("cat {}", shell_single_quote(remote_file));
     let out = match mode {
         RootMode::Direct => new_cmd(adb).args(["-s", serial, "exec-out", "cat", remote_file]).output().ok()?,
         RootMode::Su => {
-            let quoted = shell_single_quote(&cmd);
-            new_cmd(adb).args(["-s", serial, "exec-out", "su", "-c", &quoted]).output().ok()?
+            // Must be passed as one argument without inner quotes around the path;
+            // otherwise adb/su wraps it again and returns shell error text on stdout.
+            if remote_file.contains(['\'', ' ', '\n', '\r']) {
+                return None;
+            }
+            let su_cmd = format!("su -c 'cat {remote_file}'");
+            new_cmd(adb).args(["-s", serial, "exec-out", &su_cmd]).output().ok()?
         }
         RootMode::None => return None,
     };
     out.status.success().then_some(out.stdout)
+}
+
+/// Whether Android on `serial` has finished booting.
+pub fn is_boot_completed(adb: &Path, serial: &str) -> bool {
+    run_adb(adb, &["-s", serial, "shell", "getprop", "sys.boot_completed"]).is_ok_and(|out| out.trim() == "1")
+}
+
+/// Drop a network device's connection, so that a stale "offline" entry is not kept after it restarts.
+pub fn disconnect(adb: &Path, serial: &str) {
+    if serial.contains(':') {
+        let _ = new_cmd(adb).args(["disconnect", serial]).output();
+    }
+}
+
+/// Check whether KakaoNavi is installed on `serial`.
+pub fn is_kakaonavi_installed(adb: &Path, serial: &str) -> bool {
+    run_adb(adb, &["-s", serial, "shell", "pm", "path", KAKAONAVI_PACKAGE])
+        .is_ok_and(|out| !parse_pm_paths(&out).is_empty())
+}
+
+/// Open KakaoNavi on `serial`.
+pub fn launch_kakaonavi(adb: &Path, serial: &str) -> bool {
+    new_cmd(adb)
+        .args(["-s", serial, "shell", "monkey", "-p", KAKAONAVI_PACKAGE, "-c", "android.intent.category.LAUNCHER", "1"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// Open KakaoNavi's Play Store page on `serial`.
+pub fn open_kakaonavi_store(adb: &Path, serial: &str) -> bool {
+    let url = format!("market://details?id={KAKAONAVI_PACKAGE}");
+    new_cmd(adb)
+        .args(["-s", serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", &url])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// Whether at least one downloaded voice is visible: in the external app folder, or with root in internal storage.
+pub fn has_downloaded_dlc_files(adb: &Path, serial: &str, mode: RootMode) -> bool {
+    let has_voice = |listing: &str| {
+        listing.lines().map(str::trim).any(|e| is_complete_dlc_name(e) && crate::archive::is_safe_id(e))
+    };
+    let external = EXTERNAL_DLC_DIRS
+        .iter()
+        .any(|dir| run_adb(adb, &["-s", serial, "shell", "ls", "-1", dir]).is_ok_and(|listing| has_voice(&listing)));
+    external
+        || INTERNAL_DLC_DIRS.iter().any(|dir| {
+            let ls_cmd = format!("ls -1 {}", shell_single_quote(dir));
+            run_root_stdout(adb, serial, mode, &ls_cmd).is_some_and(|listing| has_voice(&listing))
+        })
+}
+
+/// Extract `id -> name` pairs for `navigation_voice` objects from KakaoNavi's WebView HTTP cache.
+/// Reads only `id` and `name`; ignores URLs, hashes, and everything else.
+pub fn read_app_voice_names(adb: &Path, serial: &str, mode: RootMode) -> BTreeMap<String, String> {
+    let cmd = format!("grep -al navigation_voice {}/* 2>/dev/null || true", shell_single_quote(INTERNAL_CACHE_DIR));
+    let Some(list_out) = run_root_stdout(adb, serial, mode, &cmd) else {
+        return BTreeMap::new();
+    };
+    let mut names = BTreeMap::new();
+    for line in list_out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let cat_cmd = format!("cat {}", shell_single_quote(line));
+        let out = match mode {
+            RootMode::Direct => new_cmd(adb).args(["-s", serial, "exec-out", &cat_cmd]).output().ok(),
+            RootMode::Su => {
+                let su_cmd = format!("su -c {}", shell_single_quote(&cat_cmd));
+                new_cmd(adb).args(["-s", serial, "exec-out", &su_cmd]).output().ok()
+            }
+            RootMode::None => None,
+        };
+        if let Some(o) = out
+            && o.status.success()
+        {
+            for (id, name) in parse_voice_names_from_cache_bytes(&o.stdout) {
+                names.entry(id).or_insert(name);
+            }
+        }
+    }
+    names
+}
+
+/// Scan raw cache file bytes for JSON objects containing `"dlc_type":"navigation_voice"`.
+/// Extracts only `id` and `name` fields; never stores URLs or other metadata.
+pub fn parse_voice_names_from_cache_bytes(bytes: &[u8]) -> BTreeMap<String, String> {
+    let mut names = BTreeMap::new();
+    let text = String::from_utf8_lossy(bytes);
+    let needle = "\"navigation_voice\"";
+    let mut search_from = 0;
+
+    while let Some(rel) = text[search_from..].find(needle) {
+        let hit = search_from + rel;
+        search_from = hit + needle.len();
+
+        // Expand to enclosing `{ ... }` object.
+        let Some(obj_start) = text[..hit].rfind('{') else {
+            continue;
+        };
+        let Some(obj_end_rel) = text[hit..].find('}') else {
+            continue;
+        };
+        let obj = &text[obj_start..=hit + obj_end_rel];
+        if !obj.contains("\"dlc_type\"") {
+            continue;
+        }
+        let Some(id) = extract_flat_json_str(obj, "id") else {
+            continue;
+        };
+        let Some(name) = extract_flat_json_str(obj, "name") else {
+            continue;
+        };
+        if crate::archive::is_safe_id(&id) && !name.is_empty() {
+            names.entry(id).or_insert(name);
+        }
+    }
+    names
+}
+
+fn extract_flat_json_str(obj: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = obj.find(&needle)?;
+    let after = obj[pos + needle.len()..].trim_start();
+    let val_start = after.strip_prefix(':')?.trim_start();
+    let rest = val_start.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some((_, esc)) = chars.next() {
+                match esc {
+                    '"' | '\\' | '/' => out.push(esc),
+                    'n' => out.push(' '),
+                    'r' | 't' => out.push(' '),
+                    'u' => {
+                        let hex_start = i + 2;
+                        if let Some(hex) = rest.get(hex_start..hex_start + 4)
+                            && let Ok(code) = u16::from_str_radix(hex, 16)
+                            && let Some(c) = char::from_u32(code as u32)
+                        {
+                            out.push(c);
+                            for _ in 0..4 {
+                                chars.next();
+                            }
+                        }
+                    }
+                    _ => out.push(esc),
+                }
+            }
+        } else if ch == '"' {
+            return Some(out.trim().to_string());
+        } else {
+            out.push(ch);
+        }
+    }
+    None
 }
 
 fn run_adb(adb: &Path, args: &[&str]) -> Result<String, String> {

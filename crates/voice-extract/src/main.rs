@@ -1,14 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Windows GUI tool (with silent CLI switches for automation) for extracting KakaoNavi voices.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 
 use clap::Parser;
 use pqpnavi_voice_extract::adb::{
     DeviceFilter, discover_emulator_ports, discover_emulator_roots, find_adb, pull_from_device,
 };
 use pqpnavi_voice_extract::archive::{ExtractedBundle, collect_from_paths};
+use pqpnavi_voice_extract::auto::{AutoCallbacks, AutoOptions, run_auto};
 use pqpnavi_voice_extract::gui::{DemoState, GuiLaunchOptions, run_gui};
 use pqpnavi_voice_extract::output::{WriteStatus, detect_mod_dir};
 use pqpnavi_voice_extract::{ExtractReport, strings, write_bundle};
@@ -16,10 +19,10 @@ use pqpnavi_voice_extract::{ExtractReport, strings, write_bundle};
 #[derive(Parser, Debug)]
 #[command(
     name = "pqpnavi-voice-extract",
-    about = "본인 기기·에뮬레이터·앱 설치 파일에서 카카오내비 음성과 효과음을 PqpNavi 폴더로 추출합니다.",
-    long_about = "본인이 카카오내비 앱에서 직접 내려받은 목소리(.dlc)와 앱 설치 파일의 기본 목소리·효과음을\n\
-                  검증 후 PqpNavi/voices/ 구조로 저장합니다.\n\
-                  이 도구는 카카오 서버에 접속하지 않으며, 루팅·패치·우회 작업을 하지 않습니다."
+    about = "본인 기기·에뮬레이터·앱 파일에서 카카오내비 목소리와 효과음을 PqpNavi 폴더로 가져옵니다.",
+    long_about = "본인이 카카오내비 앱에서 받은 목소리(.dlc)와 앱 파일의 기본 목소리·효과음을\n\
+                  확인한 뒤 PqpNavi/voices/ 폴더에 저장합니다.\n\
+                  카카오 서버에 접속하지 않으며, 로그인·루팅·앱 변조를 하지 않습니다."
 )]
 struct Cli {
     /// 추출할 .apk, .apkm, .xapk 파일 또는 내려받은 .dlc 폴더 경로 (여러 개 지정 가능)
@@ -54,7 +57,16 @@ struct Cli {
     #[arg(long)]
     cli: bool,
 
-    /// (검증용) 시뮬레이션 상태로 창을 엽니다: found, running, done, unauthorized
+    /// 창의 '목소리 자동으로 가져오기'와 같은 일을 창 없이 합니다.
+    #[arg(long)]
+    auto: bool,
+
+    /// --auto에서 에뮬레이터 실행·루트 권한 허용을 묻지 않고 진행합니다.
+    #[arg(long, requires = "auto")]
+    yes: bool,
+
+    /// (검증용) 시뮬레이션 상태로 창을 엽니다: found, running, done, unauthorized, idle, auto-running,
+    /// question, auto-done, auto-error
     #[arg(long, hide = true)]
     demo_state: Option<String>,
 
@@ -65,18 +77,25 @@ struct Cli {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.auto {
+        return auto(cli);
+    }
     let cli_mode = cli.cli
         || cli.phone
         || cli.emulator
         || !cli.connect.is_empty()
         || (!cli.inputs.is_empty() && cli.demo_state.is_none() && cli.screenshot.is_none());
-
     if !cli_mode {
         let demo_state = cli.demo_state.as_deref().and_then(|s| match s.to_ascii_lowercase().as_str() {
             "found" => Some(DemoState::Found),
             "running" => Some(DemoState::Running),
             "done" => Some(DemoState::Done),
             "unauthorized" => Some(DemoState::Unauthorized),
+            "idle" => Some(DemoState::Idle),
+            "auto-running" => Some(DemoState::AutoRunning),
+            "question" => Some(DemoState::Question),
+            "auto-done" => Some(DemoState::AutoDone),
+            "auto-error" => Some(DemoState::AutoError),
             _ => None,
         });
         let opts = GuiLaunchOptions {
@@ -104,6 +123,90 @@ fn main() -> ExitCode {
         eprintln!("오류: {err}");
     }
     if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// Progress goes to stdout line by line. The answer to every question is `--yes`.
+struct ConsoleCallbacks {
+    yes: bool,
+}
+
+impl ConsoleCallbacks {
+    fn ask(&self, question: &str) -> bool {
+        println!("{question}");
+        if !self.yes {
+            println!("{}", strings::AUTO_NEEDS_YES);
+        }
+        self.yes
+    }
+}
+
+impl AutoCallbacks for ConsoleCallbacks {
+    fn on_status(&mut self, message: &str) {
+        println!("{message}");
+    }
+
+    fn confirm_start_mumu(&mut self, question: &str) -> bool {
+        self.ask(question)
+    }
+
+    fn confirm_enable_root(&mut self, question: &str) -> bool {
+        self.ask(question)
+    }
+}
+
+/// Exit codes: 0 all voices written, 1 error or downloaded voices left out, 2 cancelled or not
+/// allowed, 3 a permission the tool switched on could not be switched off.
+fn auto(cli: Cli) -> ExitCode {
+    if !cli.inputs.is_empty() || cli.phone || cli.emulator {
+        eprintln!("오류: {}", strings::CLI_AUTO_NEEDS_NO_INPUT);
+        return ExitCode::FAILURE;
+    }
+    let options = AutoOptions {
+        adb_override: cli.adb,
+        connect_addrs: cli.connect,
+        search_roots: default_search_roots(),
+        explicit_output: cli.output,
+        overwrite: cli.overwrite,
+        ..AutoOptions::default()
+    };
+    let (notices, restore_failed, code) =
+        match run_auto(&options, &AtomicBool::new(false), &mut ConsoleCallbacks { yes: cli.yes }) {
+            Ok(summary) if summary.cancelled => {
+                println!("{}", strings::AUTO_CANCELLED);
+                (summary.notices, summary.restore_failed, 2)
+            }
+            Ok(summary) => {
+                println!("{}", strings::auto_voice_total(summary.voices, summary.named));
+                println!(
+                    "{}",
+                    strings::auto_done_summary(
+                        summary.written,
+                        summary.overwritten,
+                        summary.skipped,
+                        summary.effects,
+                        summary.targets.len(),
+                    )
+                );
+                for target in &summary.targets {
+                    println!("{}", strings::result_folder(&target.join("voices").to_string_lossy()));
+                }
+                if summary.incomplete {
+                    println!("{}", strings::AUTO_INCOMPLETE_TITLE);
+                }
+                (summary.notices, summary.restore_failed, u8::from(summary.incomplete))
+            }
+            Err(error) => {
+                eprintln!("오류: {}", error.message);
+                (error.notices, error.restore_failed, 1)
+            }
+        };
+    for note in &notices {
+        println!("안내: {note}");
+    }
+    for line in &restore_failed {
+        eprintln!("{line}");
+    }
+    ExitCode::from(if restore_failed.is_empty() { code } else { 3 })
 }
 
 fn run(cli: Cli) -> Result<(), String> {
@@ -135,6 +238,7 @@ fn run(cli: Cli) -> Result<(), String> {
     };
 
     let mut notices = Vec::new();
+    let mut voice_names = BTreeMap::new();
     let _staging_guard = if use_phone {
         let adb_path = find_adb(cli.adb.as_deref()).ok_or_else(|| {
             "adb 실행 파일을 찾지 못했습니다. Android Platform-Tools를 설치하고 PATH에 추가하거나 --adb 옵션으로 경로를 지정해 주세요."
@@ -152,19 +256,20 @@ fn run(cli: Cli) -> Result<(), String> {
         } else {
             DeviceFilter::Any
         };
-        println!("기기/에뮬레이터에서 카카오내비 내려받은 목소리와 설치 파일을 가져오는 중...");
+        println!("기기나 에뮬레이터에서 카카오내비 목소리와 앱 파일을 가져오는 중...");
         let pulled = pull_from_device(&adb_path, staging.path(), &connect_addrs, None, filter)?;
         println!("사용한 기기: {}", pulled.serial);
-        input_paths.extend(pulled.apk_files);
-        input_paths.extend(pulled.extra_dlc_files);
+        input_paths.extend(pulled.inputs());
+        voice_names = pulled.voice_names;
         notices = pulled.notices;
         Some(staging)
     } else {
         None
     };
 
-    let bundle = collect_from_paths(&input_paths)?;
+    let mut bundle = collect_from_paths(&input_paths)?;
     drop(_staging_guard);
+    bundle.names.extend(voice_names);
 
     if bundle.voices.is_empty() && bundle.effects.is_empty() {
         for line in &bundle.skipped {
@@ -173,7 +278,7 @@ fn run(cli: Cli) -> Result<(), String> {
         for note in &notices {
             println!("안내: {note}");
         }
-        return Err("추출할 수 있는 유효한 음성(.dlc) 또는 효과음(snd_0/3/5.mp3)을 찾지 못했습니다.".into());
+        return Err("가져올 수 있는 목소리(.dlc)나 효과음(snd_0/3/5.mp3)을 찾지 못했습니다.".into());
     }
 
     let report = write_bundle(&bundle, &target_dir, cli.overwrite)?;
@@ -192,7 +297,7 @@ fn print_report(target_dir: &Path, bundle: &ExtractedBundle, report: &ExtractRep
     }
     if !report.skipped_existing_voices.is_empty() {
         println!(
-            "목소리 유지 ({}, --overwrite로 덮어쓰기 가능): {}",
+            "목소리 그대로 둠 ({}, --overwrite로 덮어쓰기 가능): {}",
             report.skipped_existing_voices.len(),
             fmt_list(&report.skipped_existing_voices)
         );
@@ -205,7 +310,7 @@ fn print_report(target_dir: &Path, bundle: &ExtractedBundle, report: &ExtractRep
     }
     if !report.skipped_existing_effects.is_empty() {
         println!(
-            "효과음 유지 ({}, --overwrite로 덮어쓰기 가능): {}",
+            "효과음 그대로 둠 ({}, --overwrite로 덮어쓰기 가능): {}",
             report.skipped_existing_effects.len(),
             report.skipped_existing_effects.join(", ")
         );
@@ -218,8 +323,8 @@ fn print_report(target_dir: &Path, bundle: &ExtractedBundle, report: &ExtractRep
     let missing = bundle.missing_from_catalog();
     if !missing.is_empty() {
         let list = missing.iter().map(|(id, name)| format!("{name} ({id})")).collect::<Vec<_>>().join(", ");
-        println!("아직 내려받지 않은 목소리 ({}): {list}", missing.len());
-        println!("안내: 위 목소리를 카카오내비 앱에서 직접 내려받은 뒤 이 도구를 다시 실행해 주세요.");
+        println!("앱에서 아직 안 받은 목소리 ({}): {list}", missing.len());
+        println!("안내: 위 목소리를 카카오내비 앱에서 먼저 받은 뒤 이 도구를 다시 실행해 주세요.");
     }
     for line in &report.skipped_inputs {
         println!("건너뜀: {line}");
