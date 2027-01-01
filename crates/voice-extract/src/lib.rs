@@ -3,9 +3,12 @@
 pub mod adb;
 pub mod archive;
 pub mod arsc;
+pub mod auto;
 pub mod gui;
+pub mod mumu;
 pub mod output;
 pub mod strings;
+mod style;
 
 use std::path::Path;
 

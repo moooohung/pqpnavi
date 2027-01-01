@@ -1,20 +1,23 @@
-//! Plain, responsive eframe/egui desktop window for extracting KakaoNavi voices.
+//! Desktop window for extracting KakaoNavi voices: the one-button view and the manual view.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
-use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, RichText};
+use eframe::egui::{self, Frame, Margin, RichText};
 
 use crate::adb::{
     DeviceFilter, discover_emulator_ports, discover_emulator_roots, find_adb, is_emulator_serial, probe_devices,
     pull_from_device,
 };
 use crate::archive::{ExtractedBundle, collect_from_paths};
+use crate::auto::{AutoCallbacks, AutoError, AutoOptions, AutoSummary, run_auto};
 use crate::output::detect_mod_dir;
+use crate::style::{self, Kind, Sign};
 use crate::{ExtractReport, strings, write_selected};
 
 /// Pre-populated UI states used for verification screenshots.
@@ -24,6 +27,11 @@ pub enum DemoState {
     Running,
     Done,
     Unauthorized,
+    Idle,
+    AutoRunning,
+    Question,
+    AutoDone,
+    AutoError,
 }
 
 #[derive(Clone, Debug)]
@@ -97,6 +105,44 @@ pub enum WorkerEvent {
     ScanCancelled,
     ExtractFinished { report: ExtractReport, target_voices_dir: PathBuf, cancelled: bool },
     Error { title: String, detail: String },
+    AutoStatus(String),
+    AutoQuestion { question: String, accept: &'static str },
+    AutoFinished(Box<Result<AutoSummary, AutoError>>),
+}
+
+/// What the one-button view shows.
+enum AutoPhase {
+    Idle,
+    Running { status: String },
+    Question { question: String, accept: &'static str },
+    Finished(Box<Result<AutoSummary, AutoError>>),
+}
+
+struct WindowCallbacks {
+    events: Sender<WorkerEvent>,
+    answers: Receiver<bool>,
+}
+
+impl WindowCallbacks {
+    fn ask(&mut self, question: &str, accept: &'static str) -> bool {
+        let _ = self.events.send(WorkerEvent::AutoQuestion { question: question.to_string(), accept });
+        // A closed window drops the sender, which answers no.
+        self.answers.recv().unwrap_or(false)
+    }
+}
+
+impl AutoCallbacks for WindowCallbacks {
+    fn on_status(&mut self, message: &str) {
+        let _ = self.events.send(WorkerEvent::AutoStatus(message.to_string()));
+    }
+
+    fn confirm_start_mumu(&mut self, question: &str) -> bool {
+        self.ask(question, strings::BTN_START_MUMU)
+    }
+
+    fn confirm_enable_root(&mut self, question: &str) -> bool {
+        self.ask(question, strings::BTN_ALLOW_AND_CONTINUE)
+    }
 }
 
 enum AppPhase {
@@ -109,6 +155,12 @@ enum AppPhase {
 }
 
 pub struct VoiceExtractApp {
+    auto: AutoPhase,
+    advanced: bool,
+    sources_loaded: bool,
+    explicit_target: Option<PathBuf>,
+    answer_tx: Option<Sender<bool>>,
+    close_when_done: bool,
     search_roots: Vec<PathBuf>,
     adb_path: Option<PathBuf>,
     sources: Vec<SourceEntry>,
@@ -126,12 +178,23 @@ pub struct VoiceExtractApp {
     screenshot_requested: bool,
     screenshot_done: Arc<AtomicBool>,
     frame_count: u32,
+    /// How far the one-button run has come; it never goes back.
+    auto_step: usize,
+    /// The view the window frame was last set up for.
+    shaped_advanced: Option<bool>,
+    /// The content height and zoom the one-button window was last sized to.
+    auto_height: Option<(f32, f32)>,
+    /// Height of what stands below the voice list of the manual view.
+    below_list: f32,
+    /// Height of the status line and the buttons of the manual view.
+    action_height: f32,
 }
 
 impl VoiceExtractApp {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: GuiLaunchOptions) -> Self {
-        install_korean_font(&cc.egui_ctx);
+        style::install(&cc.egui_ctx);
 
+        let explicit_target = opts.initial_target.clone();
         let detected = opts.initial_target.or_else(|| detect_mod_dir(&opts.search_roots));
         let target_auto_detected = detected.is_some();
         let target_dir = detected
@@ -140,6 +203,12 @@ impl VoiceExtractApp {
             .into_owned();
 
         let mut app = Self {
+            auto: AutoPhase::Idle,
+            advanced: false,
+            sources_loaded: false,
+            explicit_target,
+            answer_tx: None,
+            close_when_done: false,
             search_roots: opts.search_roots,
             adb_path: None,
             sources: Vec::new(),
@@ -157,18 +226,87 @@ impl VoiceExtractApp {
             screenshot_requested: false,
             screenshot_done: Arc::new(AtomicBool::new(false)),
             frame_count: 0,
+            auto_step: 0,
+            shaped_advanced: None,
+            auto_height: None,
+            below_list: 120.0,
+            action_height: 128.0,
         };
 
         if let Some(demo) = opts.demo_state {
             app.apply_demo_state(demo);
-        } else {
+        } else if !opts.initial_inputs.is_empty() {
             for path in opts.initial_inputs {
                 app.sources.push(SourceEntry::Local { path });
             }
-            app.refresh_sources();
+            app.open_advanced();
         }
 
         app
+    }
+
+    /// The manual list looks for devices only when it is first opened.
+    fn open_advanced(&mut self) {
+        self.advanced = true;
+        if !self.sources_loaded {
+            self.sources_loaded = true;
+            self.refresh_sources();
+        }
+    }
+
+    fn auto_running(&self) -> bool {
+        matches!(self.auto, AutoPhase::Running { .. } | AutoPhase::Question { .. })
+    }
+
+    fn start_auto(&mut self) {
+        if self.worker_rx.is_some() {
+            return;
+        }
+        let (events, rx) = mpsc::channel();
+        let (answer_tx, answers) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let options = AutoOptions {
+            search_roots: self.search_roots.clone(),
+            explicit_output: self.explicit_target.clone(),
+            ..AutoOptions::default()
+        };
+        self.worker_rx = Some(rx);
+        self.cancel_flag = Some(cancel.clone());
+        self.answer_tx = Some(answer_tx);
+        self.auto_step = 0;
+        self.set_auto_status(strings::AUTO_FINDING_EMULATOR.into());
+
+        thread::spawn(move || {
+            let mut callbacks = WindowCallbacks { events: events.clone(), answers };
+            let result = run_auto(&options, &cancel, &mut callbacks);
+            let _ = events.send(WorkerEvent::AutoFinished(Box::new(result)));
+        });
+    }
+
+    fn answer(&mut self, yes: bool) {
+        if let Some(tx) = &self.answer_tx {
+            let _ = tx.send(yes);
+        }
+        self.set_auto_status(strings::AUTO_FINDING_EMULATOR.into());
+    }
+
+    fn cancel_auto(&mut self) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if matches!(self.auto, AutoPhase::Question { .. }) {
+            self.answer(false);
+        }
+        self.set_auto_status(strings::PROGRESS_CANCELLING.into());
+    }
+
+    /// Closing the window in the middle of a run cancels it and waits for root to be switched off.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && self.auto_running() && self.worker_rx.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_when_done = true;
+            self.cancel_auto();
+        }
     }
 
     fn apply_demo_state(&mut self, state: DemoState) {
@@ -194,6 +332,7 @@ impl VoiceExtractApp {
                 }];
                 self.rows = sample_voice_rows();
                 self.phase = AppPhase::Extracting { current: 2, total: 5, label: "유나 (snd_yuna)".into() };
+                self.cancel_flag = Some(Arc::default());
             }
             DemoState::Done => {
                 self.sources = vec![SourceEntry::Device {
@@ -229,7 +368,37 @@ impl VoiceExtractApp {
                     detail: strings::ERROR_UNAUTHORIZED_DETAIL.into(),
                 };
             }
+            DemoState::Idle => {}
+            DemoState::AutoRunning => self.set_auto_status(strings::AUTO_READING_VOICES.into()),
+            DemoState::Question => {
+                self.auto = AutoPhase::Question {
+                    question: strings::AUTO_PROMPT_KERNELSU.into(),
+                    accept: strings::BTN_ALLOW_AND_CONTINUE,
+                };
+            }
+            DemoState::AutoDone => {
+                self.auto = AutoPhase::Finished(Box::new(Ok(AutoSummary {
+                    voices: 23,
+                    named: 23,
+                    written: 23,
+                    effects: 3,
+                    targets: vec![PathBuf::from(
+                        r"C:\Program Files (x86)\Steam\steamapps\common\Grand Theft Auto IV\GTAIV\plugins\PqpNavi",
+                    )],
+                    notices: vec![strings::internal_pulled(23)],
+                    ..AutoSummary::default()
+                })));
+            }
+            DemoState::AutoError => {
+                self.auto = AutoPhase::Finished(Box::new(Err(AutoError {
+                    message: strings::AUTO_KAKAONAVI_MISSING.into(),
+                    notices: Vec::new(),
+                    restore_failed: Vec::new(),
+                })));
+            }
         }
+        self.advanced =
+            matches!(state, DemoState::Found | DemoState::Running | DemoState::Done | DemoState::Unauthorized);
     }
 
     fn refresh_sources(&mut self) {
@@ -467,32 +636,58 @@ impl VoiceExtractApp {
                     self.phase = AppPhase::Error { title, detail };
                     finished = true;
                 }
+                WorkerEvent::AutoStatus(status) => self.set_auto_status(status),
+                WorkerEvent::AutoQuestion { question, accept } => {
+                    // A cancel that came before the question was shown has answered it.
+                    if self.cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+                        self.answer(false);
+                    } else {
+                        self.auto = AutoPhase::Question { question, accept };
+                    }
+                }
+                WorkerEvent::AutoFinished(result) => {
+                    let restored = match result.as_ref() {
+                        Ok(summary) => summary.restore_failed.is_empty(),
+                        Err(error) => error.restore_failed.is_empty(),
+                    };
+                    if std::mem::take(&mut self.close_when_done) && restored {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    self.auto = AutoPhase::Finished(result);
+                    finished = true;
+                }
             }
         }
         if disconnected && !finished {
-            if self.cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
+            let stopped = "작업이 예기치 않게 종료되었습니다.";
+            if self.auto_running() {
+                self.auto = AutoPhase::Finished(Box::new(Err(AutoError {
+                    message: stopped.into(),
+                    notices: Vec::new(),
+                    restore_failed: Vec::new(),
+                })));
+            } else if self.cancel_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
                 self.phase = AppPhase::Cancelled;
             } else {
-                self.phase = AppPhase::Error {
-                    title: strings::ERROR_TITLE.into(),
-                    detail: "작업이 예기치 않게 종료되었습니다.".into(),
-                };
+                self.phase = AppPhase::Error { title: strings::ERROR_TITLE.into(), detail: stopped.into() };
             }
             finished = true;
         }
         if finished {
             self.worker_rx = None;
             self.cancel_flag = None;
+            self.answer_tx = None;
         } else if self.worker_rx.is_some() {
-            ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if dropped.is_empty() {
+        if dropped.is_empty() || self.auto_running() {
             return;
         }
+        self.advanced = true;
         let mut paths = Vec::new();
         for file in dropped {
             let path = file.path().to_path_buf();
@@ -538,245 +733,659 @@ impl eframe::App for VoiceExtractApp {
         let ctx = ui.ctx().clone();
         self.poll_worker(&ctx);
         self.handle_dropped_files(&ctx);
+        self.handle_close(&ctx);
         self.handle_screenshot(&ctx);
+        self.shape_window(&ctx);
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading(strings::WINDOW_TITLE);
-            ui.label(RichText::new(strings::SUBTITLE).small().color(ui.visuals().weak_text_color()));
-            ui.add_space(6.0);
+        if self.advanced {
+            self.advanced_view(ui);
+        } else {
+            self.auto_view(ui);
+        }
+    }
+}
 
-            // 1. Sources
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.strong(strings::SECTION_SOURCES);
-                let busy = self.worker_rx.is_some();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!busy, egui::Button::new(strings::BTN_REFRESH)).clicked() {
-                        self.refresh_sources();
-                    }
-                    if ui.button(strings::BTN_PICK_FOLDER).clicked()
-                        && let Some(dir) =
-                            rfd::FileDialog::new().set_title(strings::DIALOG_PICK_FOLDER_TITLE).pick_folder()
-                    {
-                        if !self.sources.iter().any(|s| matches!(s, SourceEntry::Local { path } if path == &dir)) {
-                            self.sources.push(SourceEntry::Local { path: dir.clone() });
-                        }
-                        self.start_scan(ScanSource::LocalPaths(vec![dir]));
-                    }
-                    if ui.button(strings::BTN_PICK_FILES).clicked()
-                        && let Some(files) =
-                            rfd::FileDialog::new().set_title(strings::DIALOG_PICK_FILES_TITLE).pick_files()
-                        && !files.is_empty()
-                    {
-                        for f in &files {
-                            if !self.sources.iter().any(|s| matches!(s, SourceEntry::Local { path } if path == f)) {
-                                self.sources.push(SourceEntry::Local { path: f.clone() });
-                            }
-                        }
-                        self.start_scan(ScanSource::LocalPaths(files));
-                    }
+/// Width of the one-button view; its height follows the content.
+const AUTO_WIDTH: f32 = 520.0;
+const ADVANCED_SIZE: egui::Vec2 = egui::vec2(660.0, 720.0);
+const ADVANCED_MIN_SIZE: egui::Vec2 = egui::vec2(560.0, 420.0);
+const MIN_LIST_HEIGHT: f32 = 130.0;
+const MANUAL_TOP: i8 = 10;
+/// Room for the text of every usual state, so that the button stays in place from one to the next.
+const STATE_HEIGHT: f32 = 94.0;
+/// The same for the status line of the manual view.
+const STATUS_HEIGHT: f32 = 44.0;
+const CANCEL_WIDTH: f32 = 96.0;
+const AUTO_STEPS: usize = 4;
+
+/// The step of the one-button flow a status belongs to, unless it says nothing about the way.
+fn auto_step(status: &str) -> Option<usize> {
+    match status {
+        strings::AUTO_FINDING_EMULATOR | strings::AUTO_STARTING_EMULATOR => Some(0),
+        strings::AUTO_RESTARTING_EMULATOR | strings::AUTO_ENABLING_ROOT => Some(1),
+        strings::AUTO_WAITING_DOWNLOAD | strings::AUTO_READING_VOICES => Some(2),
+        strings::AUTO_RESTORING_ROOT | strings::PROGRESS_CANCELLING => None,
+        _ => Some(3),
+    }
+}
+
+enum AutoAction {
+    Start,
+    Accept,
+    Cancel,
+    Open(PathBuf),
+    Advanced,
+}
+
+enum ManualAction {
+    Extract,
+    Cancel,
+    Open(PathBuf),
+}
+
+impl VoiceExtractApp {
+    fn set_auto_status(&mut self, status: String) {
+        self.auto_step = self.auto_step.max(auto_step(&status).unwrap_or(0));
+        self.auto = AutoPhase::Running { status };
+    }
+
+    fn cancelling(&self) -> bool {
+        self.cancel_flag.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    /// The one-button view has the size of its content, the manual view can be resized for its list.
+    fn shape_window(&mut self, ctx: &egui::Context) {
+        if self.shaped_advanced == Some(self.advanced) {
+            return;
+        }
+        self.shaped_advanced = Some(self.advanced);
+        self.auto_height = None;
+        if ctx.input(|i| i.viewport().maximized) == Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        }
+        let min_size = if self.advanced { ADVANCED_MIN_SIZE } else { egui::Vec2::ZERO };
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_size));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(self.advanced));
+        ctx.send_viewport_cmd(egui::ViewportCommand::EnableButtons {
+            close: true,
+            minimized: true,
+            maximize: self.advanced,
+        });
+        if self.advanced {
+            resize_window(ctx, ADVANCED_SIZE);
+        }
+    }
+
+    fn auto_view(&mut self, ui: &mut egui::Ui) {
+        let ground = style::ground(ui, Margin::ZERO);
+        let content = egui::CentralPanel::default().frame(ground).show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                Frame::new().inner_margin(Margin::symmetric(24, 20)).show(ui, |ui| self.auto_content(ui)).inner
+            })
+        });
+        let wanted = (content.inner.content_size.y.ceil(), ui.ctx().zoom_factor());
+        if self.auto_height != Some(wanted) {
+            self.auto_height = Some(wanted);
+            resize_window(ui.ctx(), egui::vec2(AUTO_WIDTH, wanted.0));
+        }
+
+        match content.inner.inner {
+            Some(AutoAction::Start) => self.start_auto(),
+            Some(AutoAction::Accept) => self.answer(true),
+            Some(AutoAction::Cancel) => self.cancel_auto(),
+            Some(AutoAction::Open(folder)) => open_folder(&folder),
+            Some(AutoAction::Advanced) => self.open_advanced(),
+            None => {}
+        }
+    }
+
+    fn auto_content(&self, ui: &mut egui::Ui) -> Option<AutoAction> {
+        let mut action = None;
+        style::card(ui).inner_margin(Margin::same(18)).show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                style::sign(ui, self.auto_sign(), 48.0);
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.set_min_height(STATE_HEIGHT);
+                    self.auto_state(ui, &mut action);
                 });
             });
-            ui.label(RichText::new(strings::DROP_HINT).small().color(ui.visuals().weak_text_color()));
-
-            if self.sources.is_empty() {
-                ui.label(RichText::new(strings::SOURCE_EMPTY).color(ui.visuals().weak_text_color()));
-            } else {
-                let mut to_scan = None;
-                let mut to_remove = None;
-                for (idx, src) in self.sources.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        let is_unauth = matches!(src, SourceEntry::Device { state, .. } if state == "unauthorized");
-                        let text = if is_unauth {
-                            RichText::new(src.label()).color(Color32::from_rgb(200, 120, 40))
-                        } else {
-                            RichText::new(src.label())
-                        };
-                        ui.label(text);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if matches!(src, SourceEntry::Local { .. })
-                                && ui.button(strings::BTN_REMOVE_SOURCE).clicked()
-                            {
-                                to_remove = Some(idx);
-                            }
-                            let busy = self.worker_rx.is_some();
-                            if ui.add_enabled(!busy, egui::Button::new(strings::BTN_SCAN_SOURCE)).clicked() {
-                                to_scan = Some(src.clone());
-                            }
-                        });
-                    });
-                }
-                if let Some(idx) = to_remove {
-                    self.sources.remove(idx);
-                }
-                if let Some(src) = to_scan {
-                    let scan_source = match src {
-                        SourceEntry::Device { serial, state, .. } => ScanSource::Device { serial, state },
-                        SourceEntry::Local { path } => ScanSource::LocalPaths(vec![path]),
-                    };
-                    self.start_scan(scan_source);
-                }
-            }
-            let has_local_source = self.sources.iter().any(|s| matches!(s, SourceEntry::Local { .. }));
-            let has_device_source = self.sources.iter().any(|s| matches!(s, SourceEntry::Device { .. }));
-            if should_show_adb_missing_notice(self.adb_path.is_some(), has_local_source, has_device_source) {
-                ui.label(RichText::new(strings::SOURCE_ADB_MISSING).small().color(Color32::from_rgb(180, 100, 40)));
-            }
-
-            ui.add_space(6.0);
-
-            // 2. Voices
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.strong(strings::SECTION_VOICES);
-                let ready = self.rows.iter().filter(|r| r.state == VoiceState::Ready).count();
-                let missing = self.rows.iter().filter(|r| r.state == VoiceState::NotDownloaded).count();
-                let selected = self.rows.iter().filter(|r| r.selected).count();
-                if !self.rows.is_empty() {
-                    ui.label(RichText::new(strings::selected_summary(selected, ready, missing)).small());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(strings::BTN_SELECT_NONE).clicked() {
-                        for r in &mut self.rows {
-                            r.selected = false;
-                        }
-                    }
-                    if ui.button(strings::BTN_SELECT_ALL).clicked() {
-                        for r in &mut self.rows {
-                            if matches!(r.state, VoiceState::Ready | VoiceState::AlreadyExists) {
-                                r.selected = true;
-                            }
-                        }
-                    }
-                });
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| self.auto_buttons(ui, &mut action));
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let muted = style::palette(ui).muted;
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width() - 150.0);
+                style::small(ui, strings::SUBTITLE, muted);
             });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let toggle = style::button(
+                    ui,
+                    !self.auto_running(),
+                    Kind::Quiet,
+                    strings::BTN_ADVANCED_TOGGLE,
+                    egui::Vec2::ZERO,
+                );
+                if toggle.clicked() {
+                    action = Some(AutoAction::Advanced);
+                }
+            });
+        });
+        action
+    }
 
-            egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
-                if self.rows.is_empty() {
-                    ui.label(RichText::new(strings::VOICES_EMPTY).color(ui.visuals().weak_text_color()));
+    fn auto_sign(&self) -> Sign {
+        match &self.auto {
+            AutoPhase::Idle => Sign::Bring,
+            AutoPhase::Running { status } if status == strings::AUTO_WAITING_DOWNLOAD => Sign::Wait,
+            AutoPhase::Running { .. } => Sign::Busy,
+            AutoPhase::Question { .. } => Sign::Ask,
+            AutoPhase::Finished(result) => match result.as_ref() {
+                Ok(summary) if summary.cancelled => Sign::Stopped,
+                Ok(summary) if summary.incomplete => Sign::Partial,
+                Ok(_) => Sign::Done,
+                Err(_) => Sign::Error,
+            },
+        }
+    }
+
+    fn auto_state(&self, ui: &mut egui::Ui, action: &mut Option<AutoAction>) {
+        let p = style::palette(ui);
+        let (notices, restore_failed) = match &self.auto {
+            AutoPhase::Idle => {
+                style::title(ui, strings::WINDOW_TITLE);
+                ui.label(strings::AUTO_IDLE_HINT);
+                return;
+            }
+            AutoPhase::Running { status } => {
+                if status == strings::AUTO_WAITING_DOWNLOAD {
+                    lead_and_rest(ui, status);
+                } else if auto_step(status) == Some(AUTO_STEPS - 1) {
+                    style::title(ui, strings::AUTO_WRITING);
+                    style::path(ui, status, p.muted);
                 } else {
-                    for row in &mut self.rows {
+                    style::title(ui, status);
+                }
+                return;
+            }
+            AutoPhase::Question { question, .. } => {
+                lead_and_rest(ui, question);
+                return;
+            }
+            AutoPhase::Finished(result) => match result.as_ref() {
+                Ok(summary) if summary.cancelled => {
+                    style::title(ui, strings::AUTO_CANCELLED);
+                    (&summary.notices, &summary.restore_failed)
+                }
+                Ok(summary) => {
+                    let title =
+                        if summary.incomplete { strings::AUTO_INCOMPLETE_TITLE } else { strings::RESULT_TITLE_DONE };
+                    style::title(ui, title);
+                    ui.label(strings::auto_done_summary(
+                        summary.written,
+                        summary.overwritten,
+                        summary.skipped,
+                        summary.effects,
+                        summary.targets.len(),
+                    ));
+                    if summary.named < summary.voices {
+                        ui.label(strings::auto_voice_total(summary.voices, summary.named));
+                    }
+                    for target in &summary.targets {
+                        let voices = target.join("voices");
+                        let line = strings::result_folder(&voices.to_string_lossy());
+                        if summary.targets.len() == 1 {
+                            style::path(ui, &line, p.muted);
+                            continue;
+                        }
                         ui.horizontal(|ui| {
-                            let enabled = matches!(row.state, VoiceState::Ready | VoiceState::AlreadyExists);
-                            ui.add_enabled(enabled, egui::Checkbox::without_text(&mut row.selected));
-                            let title = if row.id.is_empty() {
-                                row.display_name.clone()
-                            } else {
-                                format!("{} ({})", row.display_name, row.id)
-                            };
-                            ui.label(title);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let (badge, color) = match row.state {
-                                    VoiceState::Ready => (strings::STATE_READY, Color32::from_rgb(40, 140, 60)),
-                                    VoiceState::AlreadyExists => {
-                                        (strings::STATE_EXISTS, ui.visuals().weak_text_color())
-                                    }
-                                    VoiceState::NotDownloaded => {
-                                        (strings::STATE_NOT_DOWNLOADED, Color32::from_rgb(190, 120, 30))
-                                    }
-                                    VoiceState::Unreadable => {
-                                        (strings::STATE_UNREADABLE, Color32::from_rgb(190, 60, 60))
-                                    }
-                                };
-                                ui.label(RichText::new(badge).small().color(color));
+                            ui.vertical(|ui| {
+                                ui.set_width(ui.available_width() - 100.0);
+                                style::path(ui, &line, p.muted);
                             });
+                            let size = egui::vec2(92.0, 0.0);
+                            if style::button(ui, true, Kind::Plain, strings::BTN_OPEN_FOLDER, size).clicked() {
+                                *action = Some(AutoAction::Open(voices));
+                            }
                         });
                     }
+                    (&summary.notices, &summary.restore_failed)
                 }
-            });
+                Err(error) => {
+                    style::title(ui, strings::ERROR_TITLE);
+                    ui.label(&error.message);
+                    (&error.notices, &error.restore_failed)
+                }
+            },
+        };
+        for line in restore_failed {
+            style::strong(ui, line, p.bad);
+        }
+        for line in notices {
+            if !self.repeats_result(line) {
+                style::small(ui, line, p.text);
+            }
+        }
+    }
 
-            let effects_text = if self.effects_found.is_empty() {
+    /// The count of voices read from the app is already in the summary of a finished run.
+    fn repeats_result(&self, note: &str) -> bool {
+        matches!(&self.auto, AutoPhase::Finished(result)
+            if result.as_ref().as_ref().is_ok_and(|s| (0..=s.voices).any(|n| note == strings::internal_pulled(n))))
+    }
+
+    fn auto_buttons(&self, ui: &mut egui::Ui, action: &mut Option<AutoAction>) {
+        let full = ui.available_width();
+        let gap = ui.spacing().item_spacing.x;
+        let main_beside = |other: f32| egui::vec2(full - other - gap, style::MAIN_HEIGHT);
+        match &self.auto {
+            AutoPhase::Running { .. } => {
+                style::route(ui, main_beside(CANCEL_WIDTH), AUTO_STEPS, self.auto_step as f32, true);
+                self.auto_cancel(ui, action);
+            }
+            AutoPhase::Question { accept, .. } => {
+                if style::button(ui, true, Kind::Main, accept, main_beside(CANCEL_WIDTH)).clicked() {
+                    *action = Some(AutoAction::Accept);
+                }
+                self.auto_cancel(ui, action);
+            }
+            AutoPhase::Idle | AutoPhase::Finished(_) => {
+                let folder = match &self.auto {
+                    AutoPhase::Finished(result) => match result.as_ref().as_ref().map(|s| s.targets.as_slice()) {
+                        Ok([target]) => Some(target.join("voices")),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let enabled = self.worker_rx.is_none();
+                let (kind, width) = if let Some(folder) = folder {
+                    let again = 190.0;
+                    if style::button(ui, true, Kind::Main, strings::BTN_OPEN_FOLDER, main_beside(again)).clicked() {
+                        *action = Some(AutoAction::Open(folder));
+                    }
+                    (Kind::Plain, again)
+                } else {
+                    (Kind::Main, full)
+                };
+                let size = egui::vec2(width, style::MAIN_HEIGHT);
+                if style::button(ui, enabled, kind, strings::BTN_AUTO_START, size).clicked() {
+                    *action = Some(AutoAction::Start);
+                }
+            }
+        }
+    }
+
+    fn auto_cancel(&self, ui: &mut egui::Ui, action: &mut Option<AutoAction>) {
+        let size = egui::vec2(CANCEL_WIDTH, style::MAIN_HEIGHT);
+        if style::button(ui, !self.cancelling(), Kind::Plain, strings::BTN_CANCEL, size).clicked() {
+            *action = Some(AutoAction::Cancel);
+        }
+    }
+
+    /// The action stays at the lower edge; on a small screen what stands above it scrolls.
+    fn advanced_view(&mut self, ui: &mut egui::Ui) {
+        let ground = style::ground(ui, Margin::ZERO);
+        egui::CentralPanel::default().frame(ground).show(ui, |ui| {
+            let whole = ui.max_rect();
+            let split = whole.bottom() - self.action_height;
+            let upper = egui::UiBuilder::new().max_rect(whole.with_max_y(split));
+            ui.scope_builder(upper, |ui| {
+                style::page(ui, |ui| {
+                    let margin = Margin { left: 24, right: 24, top: MANUAL_TOP, bottom: 0 };
+                    Frame::new().inner_margin(margin).show(ui, |ui| self.manual_choices(ui, split));
+                });
+            });
+            let lower = egui::UiBuilder::new().max_rect(whole.with_min_y(split));
+            let action = ui.scope_builder(lower, |ui| {
+                let margin = Margin { left: 24, right: 24, top: 6, bottom: 20 };
+                Frame::new().inner_margin(margin).show(ui, |ui| self.action_section(ui));
+            });
+            let height = action.response.rect.height();
+            if (self.action_height - height).abs() > 0.5 {
+                self.action_height = height;
+                ui.ctx().request_discard("height of the action");
+            }
+        });
+    }
+
+    fn manual_choices(&mut self, ui: &mut egui::Ui, bottom: f32) {
+        let start = ui.cursor().top();
+        let visible = bottom - ui.clip_rect().top().max(0.0) - f32::from(MANUAL_TOP);
+        let back =
+            style::button(ui, self.worker_rx.is_none(), Kind::Quiet, strings::BTN_BACK_TO_AUTO, egui::Vec2::ZERO);
+        if back.clicked() {
+            self.advanced = false;
+        }
+        ui.add_space(2.0);
+        self.source_section(ui);
+        ui.add_space(10.0);
+        let above = ui.cursor().top() - start;
+        self.voice_section(ui, visible - above - self.below_list);
+
+        // The voice list takes what stands above and below it leaves over.
+        let top = ui.cursor().top();
+        ui.add_space(10.0);
+        self.target_section(ui);
+        let below = ui.cursor().top() - top;
+        if (self.below_list - below).abs() > 0.5 {
+            self.below_list = below;
+            ui.ctx().request_discard("height below the voice list");
+        }
+    }
+
+    fn source_section(&mut self, ui: &mut egui::Ui) {
+        let p = style::palette(ui);
+        let busy = self.worker_rx.is_some();
+        let buttons =
+            [(true, strings::BTN_PICK_FILES), (true, strings::BTN_PICK_FOLDER), (!busy, strings::BTN_REFRESH)];
+        match style::row(ui, &buttons, |ui| style::heading(ui, strings::SECTION_SOURCES)) {
+            Some(0) => {
+                if let Some(files) = rfd::FileDialog::new().set_title(strings::DIALOG_PICK_FILES_TITLE).pick_files()
+                    && !files.is_empty()
+                {
+                    for f in &files {
+                        if !self.sources.iter().any(|s| matches!(s, SourceEntry::Local { path } if path == f)) {
+                            self.sources.push(SourceEntry::Local { path: f.clone() });
+                        }
+                    }
+                    self.start_scan(ScanSource::LocalPaths(files));
+                }
+            }
+            Some(1) => {
+                if let Some(dir) = rfd::FileDialog::new().set_title(strings::DIALOG_PICK_FOLDER_TITLE).pick_folder() {
+                    if !self.sources.iter().any(|s| matches!(s, SourceEntry::Local { path } if path == &dir)) {
+                        self.sources.push(SourceEntry::Local { path: dir.clone() });
+                    }
+                    self.start_scan(ScanSource::LocalPaths(vec![dir]));
+                }
+            }
+            Some(_) => self.refresh_sources(),
+            None => {}
+        }
+        style::small(ui, strings::DROP_HINT, p.muted);
+
+        let mut to_scan = None;
+        let mut to_remove = None;
+        style::list(ui, "sources", 104.0, true, |ui| {
+            if self.sources.is_empty() {
+                ui.label(RichText::new(strings::SOURCE_EMPTY).color(p.muted));
+            }
+            for (idx, src) in self.sources.iter().enumerate() {
+                let buttons = [(!busy, strings::BTN_SCAN_SOURCE), (true, strings::BTN_REMOVE_SOURCE)];
+                let shown = if matches!(src, SourceEntry::Local { .. }) { &buttons[..] } else { &buttons[..1] };
+                let clicked = style::row(ui, shown, |ui| {
+                    let is_unauth = matches!(src, SourceEntry::Device { state, .. } if state == "unauthorized");
+                    let color = if is_unauth { p.warn } else { p.text };
+                    style::one_line(ui, RichText::new(src.label()).color(color));
+                });
+                match clicked {
+                    Some(0) => to_scan = Some(src.clone()),
+                    Some(_) => to_remove = Some(idx),
+                    None => {}
+                }
+            }
+        });
+        if let Some(idx) = to_remove {
+            self.sources.remove(idx);
+        }
+        if let Some(src) = to_scan {
+            let scan_source = match src {
+                SourceEntry::Device { serial, state, .. } => ScanSource::Device { serial, state },
+                SourceEntry::Local { path } => ScanSource::LocalPaths(vec![path]),
+            };
+            self.start_scan(scan_source);
+        }
+        let has_local_source = self.sources.iter().any(|s| matches!(s, SourceEntry::Local { .. }));
+        let has_device_source = self.sources.iter().any(|s| matches!(s, SourceEntry::Device { .. }));
+        if should_show_adb_missing_notice(self.adb_path.is_some(), has_local_source, has_device_source) {
+            style::small(ui, strings::SOURCE_ADB_MISSING, p.warn);
+        }
+    }
+
+    /// `height` is the room for the heading and the list.
+    fn voice_section(&mut self, ui: &mut egui::Ui, height: f32) {
+        let start = ui.cursor().top();
+        let p = style::palette(ui);
+        let buttons = [(true, strings::BTN_SELECT_ALL), (true, strings::BTN_SELECT_NONE)];
+        match style::row(ui, &buttons, |ui| style::heading(ui, strings::SECTION_VOICES)) {
+            Some(0) => {
+                for r in &mut self.rows {
+                    if matches!(r.state, VoiceState::Ready | VoiceState::AlreadyExists) {
+                        r.selected = true;
+                    }
+                }
+            }
+            Some(_) => {
+                for r in &mut self.rows {
+                    r.selected = false;
+                }
+            }
+            None => {}
+        }
+
+        let heading = ui.cursor().top() - start;
+        let height = (height - heading - ui.spacing().item_spacing.y).max(MIN_LIST_HEIGHT);
+        style::list(ui, "voices", height, false, |ui| {
+            // In the list, so that a long notice leaves with the first rows when it is scrolled.
+            for note in &self.notices {
+                style::small(ui, note, p.warn);
+            }
+            if self.rows.is_empty() {
+                ui.label(RichText::new(strings::VOICES_EMPTY).color(p.muted));
+                return;
+            }
+            let effects = if self.effects_found.is_empty() {
                 strings::EFFECTS_NONE.to_string()
             } else {
                 format!("{}: {}", strings::EFFECTS_LABEL, self.effects_found.join(", "))
             };
-            ui.label(RichText::new(effects_text).small().color(ui.visuals().weak_text_color()));
-
-            for note in &self.notices {
-                ui.label(RichText::new(note).small().color(Color32::from_rgb(170, 110, 30)));
+            style::small(ui, &effects, p.muted);
+            for row in &mut self.rows {
+                let y = ui.cursor().top() - ui.spacing().item_spacing.y / 2.0;
+                ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, p.line));
+                voice_row(ui, row);
             }
+        });
+    }
 
-            ui.add_space(6.0);
-
-            // 3. Target
-            ui.separator();
-            ui.strong(strings::SECTION_TARGET);
-            ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut self.target_dir);
-                if ui.button(strings::BTN_PICK_TARGET).clicked()
-                    && let Some(dir) = rfd::FileDialog::new().set_title(strings::DIALOG_PICK_TARGET_TITLE).pick_folder()
-                {
-                    self.target_dir = dir.to_string_lossy().into_owned();
-                    self.target_auto_detected = false;
-                }
+    fn target_section(&mut self, ui: &mut egui::Ui) {
+        let p = style::palette(ui);
+        style::heading(ui, strings::SECTION_TARGET);
+        let pick = style::row(ui, &[(true, strings::BTN_PICK_TARGET)], |ui| {
+            let field = egui::TextEdit::singleline(&mut self.target_dir);
+            ui.add(field.desired_width(f32::INFINITY).margin(Margin::symmetric(10, 6)));
+        });
+        if pick.is_some()
+            && let Some(dir) = rfd::FileDialog::new().set_title(strings::DIALOG_PICK_TARGET_TITLE).pick_folder()
+        {
+            self.target_dir = dir.to_string_lossy().into_owned();
+            self.target_auto_detected = false;
+        }
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                style::check(ui, true, &mut self.overwrite, strings::CHECK_OVERWRITE, "");
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let hint =
+                        if self.target_auto_detected { strings::TARGET_AUTO_DETECTED } else { strings::TARGET_MANUAL };
+                    style::one_line(ui, RichText::new(hint).small().color(p.muted));
+                });
             });
-            let hint = if self.target_auto_detected { strings::TARGET_AUTO_DETECTED } else { strings::TARGET_MANUAL };
-            ui.label(RichText::new(hint).small().color(ui.visuals().weak_text_color()));
-            ui.checkbox(&mut self.overwrite, strings::CHECK_OVERWRITE);
+        });
+    }
 
-            ui.add_space(8.0);
-            ui.separator();
-
-            // 4. Action / Progress / Result
-            match &self.phase {
-                AppPhase::Idle | AppPhase::Cancelled => {
-                    if matches!(self.phase, AppPhase::Cancelled) {
-                        ui.label(RichText::new(strings::PROGRESS_CANCELLED).color(Color32::from_rgb(170, 110, 30)));
-                    }
-                    if ui.add_sized([ui.available_width(), 34.0], egui::Button::new(strings::BTN_EXTRACT)).clicked() {
-                        self.start_extract();
-                    }
+    fn action_section(&mut self, ui: &mut egui::Ui) {
+        let mut action = None;
+        ui.horizontal_top(|ui| {
+            ui.set_min_height(STATUS_HEIGHT);
+            self.manual_state(ui);
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| self.manual_buttons(ui, &mut action));
+        match action {
+            Some(ManualAction::Extract) => self.start_extract(),
+            Some(ManualAction::Cancel) => {
+                if let Some(flag) = &self.cancel_flag {
+                    flag.store(true, Ordering::Relaxed);
                 }
-                AppPhase::Scanning => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(strings::PROGRESS_SCANNING);
-                        if ui.button(strings::BTN_CANCEL).clicked()
-                            && let Some(flag) = &self.cancel_flag
-                        {
-                            flag.store(true, Ordering::Relaxed);
-                        }
-                    });
+            }
+            Some(ManualAction::Open(folder)) => open_folder(&folder),
+            None => {}
+        }
+    }
+
+    fn manual_state(&self, ui: &mut egui::Ui) {
+        let p = style::palette(ui);
+        let mark = match &self.phase {
+            AppPhase::Idle => {
+                if !self.rows.is_empty() {
+                    let ready = self.rows.iter().filter(|r| r.state == VoiceState::Ready).count();
+                    let missing = self.rows.iter().filter(|r| r.state == VoiceState::NotDownloaded).count();
+                    let selected = self.rows.iter().filter(|r| r.selected).count();
+                    let summary = egui::Label::new(strings::selected_summary(selected, ready, missing));
+                    ui.add_sized([ui.available_width(), STATUS_HEIGHT], summary);
+                }
+                return;
+            }
+            AppPhase::Scanning | AppPhase::Extracting { .. } => Sign::Busy,
+            AppPhase::Cancelled => Sign::Stopped,
+            AppPhase::Done(_) => Sign::Done,
+            AppPhase::Error { .. } => Sign::Error,
+        };
+        style::sign(ui, mark, 40.0);
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.spacing_mut().interact_size.y = 0.0;
+            match &self.phase {
+                AppPhase::Idle => {}
+                AppPhase::Cancelled | AppPhase::Scanning => {
+                    let status = match &self.phase {
+                        AppPhase::Cancelled => strings::PROGRESS_CANCELLED,
+                        _ if self.cancelling() => strings::PROGRESS_CANCELLING,
+                        _ => strings::PROGRESS_SCANNING,
+                    };
+                    // A single line stands beside the middle of the sign.
+                    ui.add_space(10.0);
+                    style::strong(ui, status, p.text);
                 }
                 AppPhase::Extracting { current, total, label } => {
-                    let frac = if *total > 0 { *current as f32 / *total as f32 } else { 0.0 };
-                    ui.add(egui::ProgressBar::new(frac).text(strings::progress_item(*current, *total, label)));
+                    let status =
+                        if self.cancelling() { strings::PROGRESS_CANCELLING } else { strings::PROGRESS_EXTRACTING };
+                    style::strong(ui, status, p.text);
                     ui.horizontal(|ui| {
-                        ui.label(strings::PROGRESS_EXTRACTING);
-                        if ui.button(strings::BTN_CANCEL).clicked() {
-                            if let Some(flag) = &self.cancel_flag {
-                                flag.store(true, Ordering::Relaxed);
-                            }
-                            ui.label(strings::PROGRESS_CANCELLING);
-                        }
+                        let travelled = if *total > 0 { *current as f32 / *total as f32 } else { 0.0 };
+                        style::route(ui, egui::vec2(200.0, 18.0), 1, travelled, true);
+                        let item = RichText::new(strings::progress_item(*current, *total, label)).small();
+                        style::one_line(ui, item.color(p.muted));
                     });
                 }
                 AppPhase::Done(summary) => {
-                    let target_open = summary.target_voices_dir.clone();
-                    ui.label(RichText::new(strings::RESULT_TITLE_DONE).strong().color(Color32::from_rgb(40, 140, 60)));
-                    ui.label(strings::result_summary(
+                    style::strong(ui, strings::RESULT_TITLE_DONE, p.good);
+                    let result = strings::result_summary(
                         summary.written_voices,
                         summary.overwritten_voices,
                         summary.skipped_voices,
                         summary.written_effects,
-                    ));
-                    ui.label(RichText::new(strings::result_folder(&target_open.to_string_lossy())).small());
-                    ui.horizontal(|ui| {
-                        if ui.button(strings::BTN_OPEN_FOLDER).clicked() {
-                            open_folder(&target_open);
-                        }
-                        if ui.button(strings::BTN_EXTRACT).clicked() {
-                            self.start_extract();
-                        }
-                    });
+                    );
+                    style::small(ui, &result, p.text);
                 }
                 AppPhase::Error { title, detail } => {
-                    ui.label(RichText::new(title).strong().color(Color32::from_rgb(190, 60, 60)));
-                    ui.label(detail);
+                    style::strong(ui, title, p.bad);
+                    egui::ScrollArea::vertical().max_height(90.0).show(ui, |ui| style::small(ui, detail, p.text));
                 }
             }
         });
     }
+
+    fn manual_buttons(&self, ui: &mut egui::Ui, action: &mut Option<ManualAction>) {
+        let full = ui.available_width();
+        let gap = ui.spacing().item_spacing.x;
+        let main_beside = |other: f32| egui::vec2(full - other - gap, style::MAIN_HEIGHT);
+        match &self.phase {
+            AppPhase::Scanning | AppPhase::Extracting { .. } => {
+                style::button(ui, false, Kind::Main, strings::BTN_EXTRACT, main_beside(CANCEL_WIDTH));
+                let stoppable = self.cancel_flag.is_some() && !self.cancelling();
+                let size = egui::vec2(CANCEL_WIDTH, style::MAIN_HEIGHT);
+                if style::button(ui, stoppable, Kind::Plain, strings::BTN_CANCEL, size).clicked() {
+                    *action = Some(ManualAction::Cancel);
+                }
+            }
+            AppPhase::Done(summary) => {
+                let again = 190.0;
+                if style::button(ui, true, Kind::Main, strings::BTN_OPEN_FOLDER, main_beside(again)).clicked() {
+                    *action = Some(ManualAction::Open(summary.target_voices_dir.clone()));
+                }
+                let size = egui::vec2(again, style::MAIN_HEIGHT);
+                if style::button(ui, true, Kind::Plain, strings::BTN_EXTRACT, size).clicked() {
+                    *action = Some(ManualAction::Extract);
+                }
+            }
+            AppPhase::Idle | AppPhase::Cancelled | AppPhase::Error { .. } => {
+                let size = egui::vec2(full, style::MAIN_HEIGHT);
+                if style::button(ui, true, Kind::Main, strings::BTN_EXTRACT, size).clicked() {
+                    *action = Some(ManualAction::Extract);
+                }
+            }
+        }
+    }
+}
+
+/// The first sentence as the title, what follows below it.
+fn lead_and_rest(ui: &mut egui::Ui, text: &str) {
+    match text.split_once(". ") {
+        Some((lead, rest)) => {
+            style::title(ui, &format!("{lead}."));
+            ui.label(rest);
+        }
+        None => style::title(ui, text),
+    }
+}
+
+fn voice_row(ui: &mut egui::Ui, row: &mut VoiceRow) {
+    let p = style::palette(ui);
+    let (badge, color) = match row.state {
+        VoiceState::Ready => (strings::STATE_READY, p.good),
+        VoiceState::AlreadyExists => (strings::STATE_EXISTS, p.muted),
+        VoiceState::NotDownloaded => (strings::STATE_NOT_DOWNLOADED, p.warn),
+        VoiceState::Unreadable => (strings::STATE_UNREADABLE, p.bad),
+    };
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            style::small(ui, badge, color);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if row.id.is_empty() {
+                    style::one_line(ui, &row.display_name);
+                } else {
+                    let enabled = matches!(row.state, VoiceState::Ready | VoiceState::AlreadyExists);
+                    style::check(ui, enabled, &mut row.selected, &row.display_name, &format!("({})", row.id));
+                }
+            });
+        });
+    });
+}
+
+/// Resize the window within its screen, moving it up when it would run off the lower edge.
+fn resize_window(ctx: &egui::Context, size: egui::Vec2) {
+    const TITLE_BAR: f32 = 32.0;
+    const TASK_BAR: f32 = 48.0;
+    let (monitor, outer) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().outer_rect));
+    let mut size = size;
+    if let Some(monitor) = monitor {
+        size = size.min(monitor - egui::vec2(0.0, TITLE_BAR + TASK_BAR));
+        // The position counts from the main screen; a window above or below it is left where it is.
+        if let Some(outer) = outer.filter(|outer| (0.0..monitor.y).contains(&outer.top())) {
+            let over = outer.top() + TITLE_BAR + size.y + TASK_BAR - monitor.y;
+            if over > 0.0 {
+                let top = (outer.top() - over).max(0.0);
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(outer.left(), top)));
+            }
+        }
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
 }
 
 fn sample_voice_rows() -> Vec<VoiceRow> {
@@ -796,23 +1405,6 @@ fn sample_voice_rows() -> Vec<VoiceRow> {
             selected: false,
         },
     ]
-}
-
-fn install_korean_font(ctx: &egui::Context) {
-    #[cfg(windows)]
-    let candidates = [r"C:\Windows\Fonts\malgun.ttf", r"C:\Windows\Fonts\malgunsl.ttf"];
-    #[cfg(not(windows))]
-    let candidates: [&str; 0] = [];
-
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = FontDefinitions::default();
-            fonts.font_data.insert("malgun".to_string(), Arc::new(FontData::from_owned(bytes)));
-            fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "malgun".to_string());
-            ctx.set_fonts(fonts);
-            break;
-        }
-    }
 }
 
 fn save_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
@@ -835,6 +1427,7 @@ pub fn run_scan_worker(source: ScanSource, adb_path: Option<&Path>, cancel: &Ato
     let mut input_paths = Vec::new();
     let mut notices = Vec::new();
     let mut unrooted_device = false;
+    let mut voice_names = std::collections::BTreeMap::new();
     let mut _staging_guard = None;
 
     match source {
@@ -863,8 +1456,8 @@ pub fn run_scan_worker(source: ScanSource, adb_path: Option<&Path>, cancel: &Ato
             let addrs = if serial.contains(':') { vec![serial.clone()] } else { Vec::new() };
             match pull_from_device(adb, staging.path(), &addrs, Some(serial.as_str()), DeviceFilter::Any) {
                 Ok(pulled) => {
-                    input_paths.extend(pulled.apk_files);
-                    input_paths.extend(pulled.extra_dlc_files);
+                    input_paths.extend(pulled.inputs());
+                    voice_names = pulled.voice_names;
                     notices = pulled.notices;
                     unrooted_device = !pulled.used_root;
                     _staging_guard = Some(staging);
@@ -891,7 +1484,10 @@ pub fn run_scan_worker(source: ScanSource, adb_path: Option<&Path>, cancel: &Ato
         return WorkerEvent::ScanCancelled;
     }
     match collected {
-        Ok(bundle) => WorkerEvent::ScanFinished { bundle, notices, unrooted_device },
+        Ok(mut bundle) => {
+            bundle.names.extend(voice_names);
+            WorkerEvent::ScanFinished { bundle, notices, unrooted_device }
+        }
         Err(detail) => WorkerEvent::Error { title: strings::ERROR_TITLE.into(), detail },
     }
 }
@@ -905,9 +1501,9 @@ pub fn should_show_adb_missing_notice(has_adb: bool, has_local_source: bool, has
 pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([640.0, 560.0])
-            .with_min_inner_size([520.0, 420.0])
+            .with_inner_size([AUTO_WIDTH, 287.0])
             .with_title(strings::WINDOW_TITLE)
+            .with_icon(style::window_icon())
             .with_active(opts.screenshot_path.is_none()),
         ..Default::default()
     };
